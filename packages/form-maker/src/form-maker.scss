@@ -60,6 +60,8 @@
 .form-maker-organizer__fields { display: grid; gap: layout.$spacing-05; margin: layout.$spacing-05 0 0; padding: 0; border: 0; min-inline-size: 0; }
 .form-maker-organizer__fields legend { @include type-style('heading-compact-01'); margin-block-end: layout.$spacing-03; }
 .form-maker-organizer__fields p { @include type-style('body-compact-01'); margin: 0; color: var(--cds-text-secondary); }
+.form-maker-page .form-maker-organizer .form-maker-organizer__toggle { align-items: flex-start; }
+.form-maker-organizer__notes { display: grid; gap: layout.$spacing-05; }
 .form-maker-job,
 .form-maker-history { margin-block-start: var(--cds-spacing-08, 2.5rem); }
 .form-maker-history--with-current { margin-block-start: var(--cds-spacing-06, 1.5rem); }
