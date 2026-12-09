@@ -57,6 +57,9 @@
 .form-maker-character-count { @include type-style('label-01'); color: var(--cds-text-secondary); margin: calc(-1 * var(--cds-spacing-05, 1rem)) 0 0; text-align: end; }
 .form-maker-submit { inline-size: 100%; max-inline-size: none; }
 .form-maker-submit-note { @include type-style('helper-text-01'); color: var(--cds-text-secondary); margin: 0; }
+.form-maker-organizer__fields { display: grid; gap: layout.$spacing-05; margin: layout.$spacing-05 0 0; padding: 0; border: 0; min-inline-size: 0; }
+.form-maker-organizer__fields legend { @include type-style('heading-compact-01'); margin-block-end: layout.$spacing-03; }
+.form-maker-organizer__fields p { @include type-style('body-compact-01'); margin: 0; color: var(--cds-text-secondary); }
 .form-maker-job,
 .form-maker-history { margin-block-start: var(--cds-spacing-08, 2.5rem); }
 .form-maker-history--with-current { margin-block-start: var(--cds-spacing-06, 1.5rem); }

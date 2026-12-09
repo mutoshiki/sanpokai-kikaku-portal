@@ -31,7 +31,7 @@ export const FormMakerWorkspace: ComponentType<{
   onProjectNameChange?: (name: string) => void;
 }>;
 export function createFormMakerSession(options: Record<string, unknown>): FormMakerSession;
-export function canonicalInput(input: Record<string, unknown>): Record<string, string>;
+export function canonicalInput(input: Record<string, unknown>): Record<string, unknown>;
 export function readFormMakerProjectLink(options?: Record<string, unknown>): FormMakerProject | null;
 export function createProjectJobStorage(options: Record<string, unknown>): Record<string, unknown>;
 export function formMakerProjectStorageKey(roomId: string, kind: 'input' | 'pending'): string;

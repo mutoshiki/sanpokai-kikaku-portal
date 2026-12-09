@@ -221,6 +221,20 @@ function formMakerProcessJob_(job) {
       try { formMakerCompleteProjectRoomLink_(job, 'failed'); } catch (_) { /* Keep the original safe failure; an uncertain reservation stays locked. */ }
     }
     if (form) {
+      // Reconcile a possibly accepted organizer response before caching a terminal partial.
+      // EnsureOrganizer refuses to submit again once this journal is marked submitting.
+      if (job.input.organizer && ['submitting', 'submitted'].indexOf(journal.organizerStage) >= 0) {
+        try {
+          formMakerEnsureOrganizerResponse_(job, form);
+          const recoveredResult = formMakerRunCreationSteps_(job, formMakerReadCreationJournal_(job.uid, job.jobId));
+          const recoveredState = recoveredResult.stepResults && Object.keys(recoveredResult.stepResults).every(function (step) { return recoveredResult.stepResults[step] === 'completed'; }) ? 'completed' : 'partial';
+          formMakerWriteCreationJournal_(job.uid, job.jobId, { stage: recoveredState, result: recoveredResult, errorCode: '' });
+          if (!formMakerFinishJob_(job, recoveredState, '', recoveredResult)) throw new Error('job_completion_write_failed');
+          return { state: recoveredState, result: recoveredResult, errorCode: '' };
+        } catch (_) {
+          journal = formMakerReadCreationJournal_(job.uid, job.jobId) || journal;
+        }
+      }
       const partial = formMakerPartialResult_(job, journal, form, code);
       formMakerWriteCreationJournal_(job.uid, job.jobId, { stage: 'partial', result: partial, errorCode: code });
       formMakerFinishJob_(job, 'partial', code, partial);
@@ -290,6 +304,7 @@ function formMakerRunCreationSteps_(job, existingJournal) {
     existingProjectRoom: Number(job.protocolVersion) === 2,
     spreadsheetId: journal.spreadsheetId || '',
     checkpoint: function (checkpoint) { formMakerWriteCreationJournal_(job.uid, job.jobId, checkpoint); },
+    prepareOrganizer: input.organizer ? function () { return formMakerEnsureOrganizerResponse_(job, form); } : null,
   });
   if (Number(job.protocolVersion) === 2 && managed.syncEnabled && managed.projectId === projectId) {
     formMakerCompleteProjectRoomLink_(job, 'linked');
@@ -301,6 +316,7 @@ function formMakerRunCreationSteps_(job, existingJournal) {
     project: managed.projectId ? 'completed' : 'failed',
     sync: managed.syncEnabled ? 'completed' : (managed.status === 'capacity' ? 'failed' : 'unknown'),
   });
+  if (input.organizer) stepResults.organizer = (formMakerReadCreationJournal_(job.uid, job.jobId) || {}).organizerResponseId ? 'completed' : 'unknown';
   const result = {
     planName: input.planName,
     createdAt: Date.now(),
@@ -734,15 +750,20 @@ function formMakerParseHandoffParticipantHashes_(value) {
   return hashes;
 }
 
-function formMakerSelectHandoffResponses_(formResponses, responseKeyCsv) {
+function formMakerSelectHandoffResponses_(formResponses, responseKeyCsv, metadata) {
   const wanted = responseKeyCsv ? formMakerParseHandoffResponseKeys_(responseKeyCsv) : [];
   const selected = Object.create(null);
+  const selectedTimes = Object.create(null);
   wanted.forEach(function (key) { selected[key] = null; });
   (formResponses || []).forEach(function (response) {
     const responseId = String(response && response.getId && response.getId() || '');
     if (!responseId) return;
-    const key = responseParticipantKey_(responseId);
+    const organizerId = metadata && metadata.organizerResponseId ? managedOrganizerIdentity_(response, metadata) : '';
+    const key = responseParticipantKey_(organizerId || responseId);
     if (!Object.prototype.hasOwnProperty.call(selected, key)) return;
+    const timestamp = response.getTimestamp ? response.getTimestamp() : null;
+    const submittedAt = timestamp ? timestamp.getTime() : 0;
+    if (selectedTimes[key] != null && submittedAt < selectedTimes[key]) return;
     const answers = Object.create(null);
     response.getItemResponses().forEach(function (itemResponse) {
       const item = itemResponse.getItem && itemResponse.getItem();
@@ -754,6 +775,7 @@ function formMakerSelectHandoffResponses_(formResponses, responseKeyCsv) {
     const name = String(answers['氏名'] || answers['名前'] || '').trim().slice(0, 120);
     const studentIdTitle = Object.keys(answers).find(function (title) { return /^(学籍番号|学生番号|学籍ID|student\s*id)$/i.test(title); });
     selected[key] = { studentId: String(studentIdTitle ? answers[studentIdTitle] : '').trim().slice(0, 80), name: name };
+    selectedTimes[key] = submittedAt;
   });
   const missing = wanted.some(function (key) { return !selected[key] || !selected[key].name; });
   if (missing) throw new Error('Selected responses are no longer available.');
@@ -841,7 +863,7 @@ function formMakerProcessHandoffJob_(job) {
   let participants = [];
   if (requestedKeys.length) {
     const form = FormApp.openById(metadata.formId);
-    participants = formMakerSelectHandoffResponses_(form.getResponses(), job.input.responseKeys);
+    participants = formMakerSelectHandoffResponses_(form.getResponses(), job.input.responseKeys, metadata);
   }
   if (manualHashes.length) {
     const room = formMakerWorkerRequest_('get', 'rooms/' + job.input.projectId + '/participants', { idToken: job.workerIdToken }).value || {};
@@ -1160,6 +1182,7 @@ function setupManagedFormResponseSync_(form, data, jobContext) {
     else if (jobContext.requestId && jobContext.tokenHash) updateCreationJob_(jobContext.requestId, jobContext.tokenHash, checkpoint);
   }
   form.setDestination(FormApp.DestinationType.SPREADSHEET, responseSpreadsheet.getId());
+  const organizerMetadata = jobContext && typeof jobContext.prepareOrganizer === 'function' ? jobContext.prepareOrganizer() : null;
 
   let spreadsheetEditorResult = { granted: true, method: '', warning: '' };
   try {
@@ -1185,7 +1208,9 @@ function setupManagedFormResponseSync_(form, data, jobContext) {
     deadline: data.deadline,
     editorEmail: data.editorEmail,
     handoffTokenHash: jobContext && jobContext.handoffTokenHash || '',
-    syncOwner: jobContext && jobContext.workerIdToken ? 'worker-v1' : 'legacy-v2'
+    syncOwner: jobContext && jobContext.workerIdToken ? 'worker-v1' : 'legacy-v2',
+    organizerResponseId: organizerMetadata && organizerMetadata.organizerResponseId || '',
+    organizerStudentHash: organizerMetadata && organizerMetadata.organizerStudentHash || ''
   });
   if (!registration) throw new Error('同期設定が混み合っています。作成済みフォームは残っています。');
 
@@ -1276,6 +1301,8 @@ function registerManagedFormImport_(metadata) {
     editorEmail: cleanText_(metadata.editorEmail, 254),
     handoffTokenHash: /^[a-f0-9]{64}$/.test(String(metadata.handoffTokenHash || '')) ? String(metadata.handoffTokenHash) : '',
     handoffVersion: /^[a-f0-9]{64}$/.test(String(metadata.handoffTokenHash || '')) ? 1 : 0,
+    organizerResponseId: cleanText_(metadata.organizerResponseId, 300),
+    organizerStudentHash: /^[a-f0-9]{64}$/.test(String(metadata.organizerStudentHash || '')) ? String(metadata.organizerStudentHash) : '',
     eventDate: cleanText_(metadata.eventDate, 30),
     deadline: cleanText_(metadata.deadline, 30),
     syncOwner: metadata.syncOwner === 'worker-v1' ? 'worker-v1' : 'legacy-v2',
@@ -1506,14 +1533,15 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
           capacity: Math.max(0, Math.min(20, Number(item.capacity || 0))),
           updatedAt: Number(item.updatedAt || 0)
         };
+        if (item.isOrganizer === true) applicants[key].isOrganizer = true;
       });
     }
   }
   if (fullRefresh) applicants = {};
   responses.forEach(function (formResponse) {
-    const applicant = normalizeManagedFormResponse_(formResponse);
+    const applicant = normalizeManagedFormResponse_(formResponse, metadata);
     if (!applicant.name) return;
-    applicants[applicant.id] = applicant;
+    if (!applicants[applicant.id] || applicant.updatedAt >= applicants[applicant.id].updatedAt) applicants[applicant.id] = applicant;
   });
   const applicantsHash = managedApplicationFingerprint_(applicants);
   const latestResponseMs = responses.reduce(function (latest, formResponse) {
@@ -1575,6 +1603,7 @@ function managedApplicationFingerprint_(applicants) {
       capacity: Number(item.capacity || 0),
       updatedAt: Number(item.updatedAt || 0),
     };
+    if (item.isOrganizer === true) canonical[key].isOrganizer = true;
   });
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(canonical), Utilities.Charset.UTF_8);
   return digest.map(function (byte) { return ('0' + ((byte + 256) % 256).toString(16)).slice(-2); }).join('');
@@ -1720,7 +1749,7 @@ function formMakerProjectRoomMeta_(room) {
  * department, LINE name, free text and car notes stay only in Google Forms/Sheets.
  */
 
-function normalizeManagedFormResponse_(formResponse) {
+function normalizeManagedFormResponse_(formResponse, metadata) {
   const answers = {};
   formResponse.getItemResponses().forEach(function (itemResponse) {
     const title = String(itemResponse.getItem().getTitle() || '').trim();
@@ -1730,15 +1759,31 @@ function normalizeManagedFormResponse_(formResponse) {
   });
 
   const sourceResponseId = String(formResponse.getId() || Utilities.getUuid());
+  const organizerId = managedOrganizerIdentity_(formResponse, metadata, answers);
   const submittedAt = formResponse.getTimestamp() ? formResponse.getTimestamp().getTime() : Date.now();
-  return {
-    id: responseParticipantKey_(sourceResponseId),
+  const applicant = {
+    id: responseParticipantKey_(organizerId || sourceResponseId),
     name: cleanText_(answers['氏名'], 120),
     grade: parseManagedGrade_(answers['学年']),
     canDrive: normalizeManagedDriver_(answers['車出しはできますか？']),
     capacity: Math.max(0, Math.min(20, parseInt(answers['運転者を除いて何人乗せられますか？'], 10) || 0)),
     updatedAt: submittedAt
   };
+  if (organizerId) applicant.isOrganizer = true;
+  return applicant;
+}
+
+function managedOrganizerIdentity_(formResponse, metadata, knownAnswers) {
+  if (!metadata || !metadata.organizerResponseId) return '';
+  if (String(formResponse.getId() || '') === metadata.organizerResponseId) return metadata.organizerResponseId;
+  if (!metadata.organizerStudentHash) return '';
+  const answers = knownAnswers || {};
+  if (!knownAnswers) formResponse.getItemResponses().forEach(function (item) { answers[item.getItem().getTitle()] = String(item.getResponse() || '').trim(); });
+  const studentId = String(answers['学籍番号'] || '').trim().normalize('NFKC');
+  if (!studentId) return '';
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, studentId, Utilities.Charset.UTF_8);
+  const hash = digest.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+  return hash === metadata.organizerStudentHash ? metadata.organizerResponseId : '';
 }
 
 function parseManagedGrade_(value) {
@@ -1890,6 +1935,72 @@ function firebasePutJson_(path, value, idToken) {
 
 function firebasePatchJson_(path, value, idToken) {
   formMakerWorkerRequest_('patch', path, { idToken: idToken, body: value });
+}
+
+
+// ===== organizer.gs =====
+// Organizer answers are ordinary Google Form responses. Only their stable role enters room metadata.
+function formMakerCanonicalOrganizer_(value) {
+  const result = {};
+  ['name', 'studentId', 'grade', 'department', 'lineName', 'canDrive', 'carModel', 'capacity', 'carNotes', 'notes'].forEach(function (key) {
+    result[key] = key === 'canDrive' ? value[key] : key === 'capacity' ? (value.canDrive ? Number(value[key]) : '') : String(value[key] == null ? '' : value[key]).trim();
+  });
+  if (!result.canDrive) { result.carModel = ''; result.carNotes = ''; }
+  return result;
+}
+
+function formMakerValidateOrganizer_(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const limits = { name: 120, studentId: 80, grade: 10, department: 120, lineName: 120, carModel: 120, carNotes: 1500, notes: 1500 };
+  if (Object.keys(value).some(function (key) { return !Object.prototype.hasOwnProperty.call(limits, key) && key !== 'canDrive' && key !== 'capacity'; })) return false;
+  if (typeof value.canDrive !== 'boolean') return false;
+  if (!Object.keys(limits).every(function (key) { return typeof value[key] === 'string' && value[key].length <= limits[key] && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(value[key]); })) return false;
+  const answer = formMakerCanonicalOrganizer_(value);
+  if (['name', 'studentId', 'department', 'lineName'].some(function (key) { return !answer[key]; }) || ['1年', '2年', '3年', '4年', '大学院', 'その他'].indexOf(answer.grade) < 0) return false;
+  return !answer.canDrive || (answer.carModel && (typeof value.capacity === 'number' || typeof value.capacity === 'string') && value.capacity !== '' && Number.isInteger(answer.capacity) && answer.capacity >= 0 && answer.capacity <= 20) ? true : false;
+}
+
+function formMakerOrganizerAnswers_(value) {
+  const a = formMakerCanonicalOrganizer_(value);
+  return { '氏名': a.name, '学籍番号': a.studentId, '学年': a.grade, '学部・学科': a.department, 'LINEの表示名': a.lineName, '車出しはできますか？': a.canDrive ? 'はい' : 'いいえ', '車種': a.carModel, '運転者を除いて何人乗せられますか？': a.canDrive ? String(a.capacity) : '', '車についての備考': a.carNotes, '自由記述': a.notes };
+}
+
+function formMakerEnsureOrganizerResponse_(job, form) {
+  if (!job.input.organizer) return null;
+  if (!formMakerValidateOrganizer_(job.input.organizer)) throw new Error('organizer_input_invalid');
+  const journal = formMakerReadCreationJournal_(job.uid, job.jobId) || {};
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, job.input.organizer.studentId.trim().normalize('NFKC'), Utilities.Charset.UTF_8);
+  const studentHash = digest.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+  if (journal.organizerResponseId) return { organizerResponseId: journal.organizerResponseId, organizerStudentHash: studentHash };
+  const answers = formMakerOrganizerAnswers_(job.input.organizer);
+  const matches = form.getResponses().filter(function (response) {
+    const actual = {};
+    response.getItemResponses().forEach(function (item) { actual[item.getItem().getTitle()] = String(item.getResponse() == null ? '' : item.getResponse()).trim(); });
+    return Object.keys(answers).every(function (title) { return (actual[title] || '') === answers[title]; });
+  });
+  if (matches.length > 1) throw new Error('organizer_response_ambiguous');
+  let response = matches[0];
+  if (!response) {
+    if (journal.organizerStage === 'submitting') throw new Error('organizer_response_outcome_unknown');
+    let draft = form.createResponse();
+    const found = {};
+    form.getItems().forEach(function (item) {
+      const title = item.getTitle();
+      if (!Object.prototype.hasOwnProperty.call(answers, title) || answers[title] === '') return;
+      const type = item.getType();
+      const question = type === FormApp.ItemType.TEXT ? item.asTextItem() : type === FormApp.ItemType.PARAGRAPH_TEXT ? item.asParagraphTextItem() : type === FormApp.ItemType.MULTIPLE_CHOICE ? item.asMultipleChoiceItem() : null;
+      if (!question || found[title]) throw new Error('organizer_form_items_invalid');
+      draft = draft.withItemResponse(question.createResponse(answers[title])); found[title] = true;
+    });
+    if (Object.keys(answers).some(function (title) { return answers[title] !== '' && !found[title]; })) throw new Error('organizer_form_items_invalid');
+    formMakerWriteCreationJournal_(job.uid, job.jobId, { organizerStage: 'submitting', stepResults: Object.assign({}, journal.stepResults || {}, { organizer: 'unknown' }) });
+    response = draft.submit();
+  }
+  const responseId = String(response.getId() || '');
+  if (!responseId) throw new Error('organizer_response_outcome_unknown');
+  const metadata = { organizerResponseId: responseId, organizerStudentHash: studentHash };
+  formMakerWriteCreationJournal_(job.uid, job.jobId, Object.assign({}, metadata, { organizerStage: 'submitted', stepResults: Object.assign({}, journal.stepResults || {}, { organizer: 'completed' }) }));
+  return metadata;
 }
 
 
@@ -2094,7 +2205,8 @@ function formMakerValidateQueuedJob_(uid, jobId, job, now) {
 function formMakerValidateInput_(input, protocolVersion) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const keys = Object.keys(input);
-  if (keys.some(function (key) { return ['planName', 'editorEmail', 'eventDate', 'deadline', 'description', 'handoffTokenHash', 'targetRoomId', 'targetRoomCapabilityHash'].indexOf(key) < 0; })) return false;
+  if (keys.some(function (key) { return ['planName', 'editorEmail', 'eventDate', 'deadline', 'description', 'handoffTokenHash', 'targetRoomId', 'targetRoomCapabilityHash', 'organizer'].indexOf(key) < 0; })) return false;
+  if (input.organizer != null && !formMakerValidateOrganizer_(input.organizer)) return false;
   if (input.handoffTokenHash != null && !/^[a-f0-9]{64}$/.test(String(input.handoffTokenHash))) return false;
   const hasTargetRoom = Boolean(input.targetRoomId || input.targetRoomCapabilityHash);
   if ((Number(protocolVersion) === 2) !== hasTargetRoom) return false;
@@ -2117,6 +2229,7 @@ function formMakerCanonicalInputJson_(input) {
     deadline: String(input.deadline || ''),
     description: String(input.description || ''),
   };
+  if (input.organizer != null) canonical.organizer = formMakerCanonicalOrganizer_(input.organizer);
   if (input.targetRoomId != null) canonical.targetRoomId = String(input.targetRoomId);
   if (input.handoffTokenHash != null) canonical.handoffTokenHash = String(input.handoffTokenHash);
   if (input.targetRoomCapabilityHash != null) canonical.targetRoomCapabilityHash = String(input.targetRoomCapabilityHash);

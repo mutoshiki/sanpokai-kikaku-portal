@@ -1,3 +1,5 @@
+import { canonicalOrganizer } from './organizer-input.js';
+
 const AUTH_CACHE_KEY = 'sanpokai-form-maker-auth-v1';
 const HANDOFF_TOKEN_KEY_PREFIX = 'sanpokai-form-maker-handoff-capability-v1:';
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{16,80}$/;
@@ -42,6 +44,7 @@ function canonicalInput(input) {
   if (!EMAIL_PATTERN.test(value.editorEmail) || value.editorEmail.length > 254) throw new Error('メールアドレスを正しく入力してください。');
   if (value.eventDate.length > 40 || value.deadline.length > 40) throw new Error('日付を正しく入力してください。');
   if (value.description.length > 3000) throw new Error('企画の説明は3,000文字以内で入力してください。');
+  if (input?.organizer != null) value.organizer = canonicalOrganizer(input.organizer);
   const targetRoomId = String(input?.targetRoomId || '').trim();
   const targetRoomJobId = String(input?.targetRoomJobId || '').trim();
   const targetRoomCapability = String(input?.targetRoomCapability || '').trim();
