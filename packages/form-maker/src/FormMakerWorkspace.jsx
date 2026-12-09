@@ -21,6 +21,7 @@ import { resolveProjectFormLinks } from './form-maker-project-links.js';
 import { notifyProjectHandoff, recoverProjectJob } from './project-job-recovery.js';
 import { shouldShowProjectToolLink } from './project-tool-link-visibility.js';
 import './form-maker.scss';
+import OrganizerAnswerFields from './OrganizerAnswerFields.jsx';
 
 const PENDING_JOB_KEY = 'sanpokai-form-maker-pending-job-v1';
 const POLL_MS = 3000;
@@ -86,6 +87,7 @@ function readinessError(error) {
 function unfinishedSteps(job) {
   const labelForStep = (key) => {
     const normalized = key.toLowerCase();
+    if (normalized === 'organizer') return '企画者の回答登録';
     if (/editor|shar/.test(normalized)) return '編集権限の共有';
     if (/sheet|spread/.test(normalized)) return '回答シートの設定';
     if (/project|room/.test(normalized)) return '企画の作成';
@@ -97,7 +99,7 @@ function unfinishedSteps(job) {
     const state = typeof result === 'string' ? result.toLowerCase() : String(result?.state || result?.status || '').toLowerCase();
     const succeeded = result === true || result?.ok === true || result?.success === true || result?.granted === true || result?.completed === true || ['complete', 'completed', 'succeeded', 'success', 'done'].includes(state);
     const failed = result === false || result?.ok === false || result?.success === false || result?.granted === false || result?.completed === false || ['failed', 'error', 'incomplete', 'skipped'].includes(state) || Boolean(result?.warning || result?.error);
-    return !succeeded && failed ? [label] : [];
+    return !succeeded && (failed || (key === 'organizer' && state === 'unknown')) ? [label] : [];
   }).filter((label, index, values) => values.indexOf(label) === index);
 }
 
@@ -393,6 +395,7 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
           </div>
           {job?.state === 'running' && job.result?.formUrl === projectFormUrl && <InlineNotification kind="info" lowContrast hideCloseButton title="フォームができました" subtitle="応募リンクは共有できます。回答の連携設定を続けています。" />}
           {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && <InlineNotification kind="warning" lowContrast hideCloseButton title="フォームはできましたが、設定が一部残っています" subtitle={jobMessage(job)} />}
+          {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && unfinishedSteps(job).length > 0 && <ul className="form-maker-incomplete-steps">{unfinishedSteps(job).map(step => <li key={step}>{step}が完了していません。</li>)}</ul>}
           <div className="form-maker-result-links">
             <Button kind="primary" size="lg" renderIcon={Copy} onClick={() => copyLink(projectFormUrl)}>応募リンクをコピー</Button>
             <a href={projectFormUrl} target="_blank" rel="noopener noreferrer">応募ページを開く <Launch size={16} aria-hidden="true" /></a>
@@ -420,6 +423,7 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
             <TextArea id="plan-description" labelText="企画の説明（任意）" helperText="集合場所や持ち物、注意事項など" rows={3} maxLength={3000} value={input.description} onFocus={() => setDescriptionFocused(true)} onBlur={() => setDescriptionFocused(false)} onChange={update('description')} />
             {(descriptionFocused || input.description.length >= 2700) && <p className="form-maker-character-count" aria-label={`3,000文字中${input.description.length}文字`}>{input.description.length.toLocaleString('ja-JP')} / 3,000文字</p>}
             {error && <div className="form-maker-submit-error"><InlineNotification kind="error" lowContrast hideCloseButton title={errorTitle} subtitle={error} />{errorNeedsRefresh && <Button kind="ghost" size="sm" renderIcon={Renew} onClick={() => void refresh()}>作成結果を確認</Button>}</div>}
+            <OrganizerAnswerFields value={input.organizer} onChange={organizer => setInput(current => { const next = { ...current }; if (organizer) next.organizer = organizer; else delete next.organizer; return next; })} />
             <Button type="submit" className="form-maker-submit" kind="primary" size="lg" disabled={!canSubmit} renderIcon={submitting ? Renew : undefined}>
               {sampleMode ? '入力内容を保存' : submitting ? '作成を依頼しています…' : '応募フォームを作成'}
             </Button>

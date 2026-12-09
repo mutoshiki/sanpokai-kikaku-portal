@@ -1,3 +1,5 @@
+import { organizerDraft } from './organizer-input.js';
+
 const ROOM_ID = /^[A-Za-z0-9_-]{6,80}$/;
 const JOB_ID = /^[a-f0-9]{32}$/;
 const INPUT_FIELDS = ['planName', 'editorEmail', 'eventDate', 'deadline', 'description'];
@@ -30,6 +32,7 @@ function cleanInput(value) {
   for (const field of INPUT_FIELDS) {
     if (typeof value[field] === 'string') result[field] = value[field].slice(0, field === 'description' ? 3000 : field === 'planName' ? 100 : 254);
   }
+  if (value.organizer) result.organizer = organizerDraft(value.organizer);
   return result;
 }
 
