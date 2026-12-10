@@ -40,6 +40,9 @@
 .form-maker-layout { max-width: 48rem; margin-inline: auto; }
 .form-maker-heading { margin-block-end: var(--cds-spacing-07, 2rem); }
 .form-maker-heading h1 { @include type-style('heading-04'); margin: 0 0 var(--cds-spacing-04, .75rem); }
+.form-maker-fields { display: grid; gap: var(--cds-spacing-05, 1rem); min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.form-maker-fields legend { @include type-style('heading-compact-01'); margin-block-end: var(--cds-spacing-03, .5rem); }
+.form-maker-fields > p { @include type-style('body-compact-01'); color: var(--cds-text-secondary); margin: 0; }
 .form-maker-heading h1:focus-visible { outline: 2px solid var(--cds-focus); outline-offset: 4px; }
 .form-maker-heading p { @include type-style('body-01'); color: var(--cds-text-secondary); margin: 0; }
 .form-maker-eyebrow { @include type-style('label-01'); margin-block-end: var(--cds-spacing-03, .5rem) !important; }

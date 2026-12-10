@@ -35,3 +35,8 @@ test('project link panel rejects edit URLs as public response links', () => {
     formUrl: '', linked: true, responseCount: 0, editUrl: '', responseSheetUrl: '',
   });
 });
+
+test('project link panel preserves an unknown answer count instead of reporting zero', () => {
+  assert.equal(resolveProjectFormLinks({ formUrl: 'https://docs.google.com/forms/d/example/viewform' }, null).responseCount, null);
+  assert.equal(resolveProjectFormLinks({ formUrl: 'https://docs.google.com/forms/d/example/viewform', responseCount: 0 }, null).responseCount, 0);
+});

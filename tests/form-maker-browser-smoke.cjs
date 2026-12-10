@@ -89,7 +89,8 @@ async function run(browser, width) {
   });
 
   await page.goto(`${BASE}form-maker/`);
-  await page.getByRole('heading', { name: '応募フォーム' }).waitFor();
+  await page.getByRole('heading', { name: 'Googleフォームで参加者を募集する' }).waitFor();
+  await page.locator('legend').filter({ hasText: '応募者に伝える情報' }).waitFor();
   if (await page.locator('iframe').count()) throw new Error(`${width}px: the form-maker page must not wait on an Apps Script iframe`);
   const lightHeader = await page.locator('.cds--header').evaluate(node => getComputedStyle(node).backgroundColor);
   if (lightHeader !== 'rgb(22, 22, 22)') throw new Error(`${width}px: Carbon header is not black in light mode (${lightHeader})`);
@@ -103,9 +104,17 @@ async function run(browser, width) {
   }
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: /表示設定を開く（現在：ダーク）/ }).waitFor({ state: 'visible' });
-  await page.getByLabel('企画名').fill('ブラウザ検証企画');
-  await page.getByLabel('メールアドレス（必須）').fill('tester@example.com');
-  await page.getByLabel('実施日').fill('2026-10-20');
+  await page.getByLabel('企画名（必須）').fill('ブラウザ検証企画');
+  await page.getByLabel('フォーム編集者のGoogleアカウントのメールアドレス（必須）').fill('tester@example.com');
+  await page.getByLabel('実施日（任意）').fill('2026-10-20');
+  await page.getByLabel('応募締切日（任意）').fill('2026-10-21');
+  await page.getByText('応募締切日は実施日以前の日付にしてください。').waitFor();
+  if (await page.getByRole('button', { name: '応募フォームを作成' }).isEnabled()) throw new Error(`${width}px: a deadline after the event date must block form creation`);
+  await page.getByLabel('応募締切日（任意）').fill('2026-10-19');
+  if (!await page.getByRole('button', { name: '応募フォームを作成' }).isEnabled()) throw new Error(`${width}px: correcting the deadline must allow form creation`);
+  await page.locator('label[for="include-organizer"]').click();
+  await page.getByText('企画者として登録し、抽選では必ず参加する人に含めます。').waitFor();
+  await page.locator('label[for="include-organizer"]').click();
   await page.getByLabel('企画の説明（任意）').fill('合成データです');
   await page.getByRole('button', { name: '応募フォームを作成' }).click();
   await page.getByText('作成を開始しています。フォームができるとここに表示されます。').waitFor();
@@ -149,7 +158,7 @@ async function runStorageDenied(browser) {
   try {
     await page.goto(`${BASE}form-maker/`);
     await page.getByLabel('企画名').fill('保存拒否テスト');
-    await page.getByLabel('メールアドレス（必須）').fill('tester@example.com');
+  await page.getByLabel('フォーム編集者のGoogleアカウントのメールアドレス（必須）').fill('tester@example.com');
     await page.getByRole('button', { name: '応募フォームを作成' }).click();
     await page.getByText('作成状況を保存できませんでした。').waitFor();
     if (writes !== 0) throw new Error('A form request was sent without a persisted idempotency key');

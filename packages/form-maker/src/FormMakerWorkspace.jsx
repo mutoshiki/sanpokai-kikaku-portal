@@ -14,7 +14,7 @@ import {
 import { Copy, Launch, Renew } from '@carbon/icons-react';
 import { FORM_MAKER_FIREBASE_CONFIG } from './firebase-public-config.js';
 import { canonicalInput, createFormMakerSession } from './form-maker-session.js';
-import { createInitialFormMakerInput, INITIAL_FORM_MAKER_INPUT } from './form-maker-input.js';
+import { createInitialFormMakerInput, getApplicationDateOrderError, INITIAL_FORM_MAKER_INPUT } from './form-maker-input.js';
 import { mergeFormMakerJobs, projectUrlWithHandoffCapability, readCachedFormMakerHistory, writeCachedFormMakerHistory } from './form-maker-history.js';
 import { createProjectJobStorage, migrateLegacyPendingJob } from './project-job-storage.js';
 import { resolveProjectFormLinks } from './form-maker-project-links.js';
@@ -103,7 +103,7 @@ function unfinishedSteps(job) {
   }).filter((label, index, values) => values.indexOf(label) === index);
 }
 
-export default function FormMakerWorkspace({ project = null, session: providedSession, createProjectLink, linkedForm = null, applicationSnapshot = null, active = true, sampleMode: requestedSampleMode = false, onNotice = () => {}, onHandoffReady = () => {}, onProjectNameChange = () => {} }) {
+export default function FormMakerWorkspace({ project = null, session: providedSession, createProjectLink, linkedForm = null, applicationSnapshot = null, active = true, sampleMode: requestedSampleMode = false, onNotice = () => {}, onHandoffReady = () => {}, onProjectNameChange = () => {}, onViewApplicants }) {
   const projectStorage = useMemo(() => project?.roomId ? createProjectJobStorage({ roomId: project.roomId }) : null, [project?.roomId]);
   const sampleMode = requestedSampleMode || project?.debugSample === true;
   const session = useMemo(() => {
@@ -249,6 +249,10 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
   const submit = async (event) => {
     event.preventDefault();
     if (submitting || !readiness.accepting || readPendingJobId(projectStorage)) return;
+    if (getApplicationDateOrderError(input)) {
+      document.getElementById('application-deadline')?.focus();
+      return;
+    }
     try {
       canonicalInput(input);
     } catch (failure) {
@@ -358,9 +362,10 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
   };
 
   const pendingId = readPendingJobId(projectStorage);
+  const dateOrderError = getApplicationDateOrderError(input);
   const accepting = readiness.accepting && readiness.state === 'ready';
   const alreadyLinked = applicationSnapshot?.linked === true;
-  const canSubmit = accepting && !submitting && !pendingId && !job && !project?.jobId && !alreadyLinked;
+  const canSubmit = accepting && !submitting && !pendingId && !job && !project?.jobId && !alreadyLinked && !dateOrderError;
   const hasFinishedForm = ['completed', 'partial'].includes(job?.state) || (job?.state === 'running' && Boolean(job?.result?.formUrl));
   const hasFinishedResult = hasFinishedForm && Boolean(job?.result?.formUrl);
   const projectHistory = project
@@ -383,21 +388,22 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
 
   return <Content ref={workspaceRootRef} id={project?.roomId ? `form-maker-${project.roomId}` : 'main-content'} className={`form-maker-page${project?.roomId ? ' form-maker-page--embedded' : ''}`}>
       <div className="form-maker-layout">
-        <h1 className="cds--visually-hidden">応募フォーム</h1>
-        {!project?.roomId && <div className="form-maker-heading">
+        <div className="form-maker-heading">
+          <h1>Googleフォームで参加者を募集する</h1>
           <p>{sampleMode ? '応募フォームの入力例を編集できます。' : projectLink ? `「${projectLink.projectName}」に連携する応募フォームを作成します。` : '企画の情報を入力すると、参加者向けの応募フォームを作成できます。'}</p>
-        </div>}
+        </div>
 
         {project?.roomId && projectFormUrl && !sampleMode && <section className="form-maker-linked-current" aria-labelledby="current-project-form-heading">
           <div className="form-maker-linked-current__summary">
             <h2 id="current-project-form-heading">この企画の応募フォーム</h2>
-            <p>{projectFormLinks.responseCount > 0 ? `回答${projectFormLinks.responseCount}件。参加者タブで確認できます。` : '応募リンクを参加者に共有できます。'}</p>
+            <p>{projectFormLinks.responseCount == null ? '回答状況を確認できません。応募リンクを共有できます。' : projectFormLinks.responseCount > 0 ? `回答${projectFormLinks.responseCount}件。応募者を確認できます。` : '回答はまだありません。応募リンクを共有できます。'}</p>
           </div>
           {job?.state === 'running' && job.result?.formUrl === projectFormUrl && <InlineNotification kind="info" lowContrast hideCloseButton title="フォームができました" subtitle="応募リンクは共有できます。回答の連携設定を続けています。" />}
           {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && <InlineNotification kind="warning" lowContrast hideCloseButton title="フォームはできましたが、設定が一部残っています" subtitle={jobMessage(job)} />}
           {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && unfinishedSteps(job).length > 0 && <ul className="form-maker-incomplete-steps">{unfinishedSteps(job).map(step => <li key={step}>{step}が完了していません。</li>)}</ul>}
           <div className="form-maker-result-links">
-            <Button kind="primary" size="lg" renderIcon={Copy} onClick={() => copyLink(projectFormUrl)}>応募リンクをコピー</Button>
+            <Button kind={projectFormLinks.responseCount > 0 && onViewApplicants ? 'tertiary' : 'primary'} size="lg" renderIcon={Copy} onClick={() => copyLink(projectFormUrl)}>応募リンクをコピー</Button>
+            {projectFormLinks.responseCount > 0 && onViewApplicants && <Button kind="primary" size="lg" onClick={onViewApplicants}>応募者を見る</Button>}
             <a href={projectFormUrl} target="_blank" rel="noopener noreferrer">応募ページを開く <Launch size={16} aria-hidden="true" /></a>
             {projectFormLinks.editUrl && <a href={projectFormLinks.editUrl} target="_blank" rel="noopener noreferrer">Googleフォームで編集 <Launch size={16} aria-hidden="true" /></a>}
             {projectFormLinks.responseSheetUrl && <a href={projectFormLinks.responseSheetUrl} target="_blank" rel="noopener noreferrer">回答シートを開く <Launch size={16} aria-hidden="true" /></a>}
@@ -414,13 +420,20 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
 
         {!hasFinishedForm && !alreadyLinked && <Tile className="form-maker-panel">
           <form onSubmit={submit} aria-label="応募フォームの作成">
-            <TextInput id="plan-name" labelText="企画名（必須）" placeholder="例：妙高山登山企画" helperText={input.planName.length > 100 ? '100文字以内にしてください。' : undefined} invalid={input.planName.length > 100} invalidText="100文字以内にしてください。" required maxLength={100} value={input.planName} onChange={update('planName')} onCompositionStart={() => { projectNameComposingRef.current = true; }} onCompositionEnd={event => { projectNameComposingRef.current = false; update('planName')(event); }} onBlur={commitProjectName} />
-            <TextInput id="editor-email" labelText="フォーム編集者のメールアドレス（必須）" helperText={sampleMode ? undefined : 'このアドレスに編集権限を付与します。'} type="email" autoComplete="email" required value={input.editorEmail} onChange={update('editorEmail')} />
-            <Grid narrow className="form-maker-date-grid">
-              <Column sm={4} md={4} lg={8}><TextInput id="event-date" labelText="実施日（任意）" type="date" value={input.eventDate} onChange={update('eventDate')} /></Column>
-              <Column sm={4} md={4} lg={8}><TextInput id="application-deadline" labelText="応募締切日（任意）" type="date" value={input.deadline} onChange={update('deadline')} /></Column>
-            </Grid>
-            <TextArea id="plan-description" labelText="企画の説明（任意）" helperText="集合場所や持ち物、注意事項など" rows={3} maxLength={3000} value={input.description} onFocus={() => setDescriptionFocused(true)} onBlur={() => setDescriptionFocused(false)} onChange={update('description')} />
+            <fieldset className="form-maker-fields">
+              <legend>企画の基本情報</legend>
+              <TextInput id="plan-name" labelText="企画名（必須）" placeholder="例：妙高山登山企画" helperText={input.planName.length > 100 ? '100文字以内にしてください。' : undefined} invalid={input.planName.length > 100} invalidText="100文字以内にしてください。" required maxLength={100} value={input.planName} onChange={update('planName')} onCompositionStart={() => { projectNameComposingRef.current = true; }} onCompositionEnd={event => { projectNameComposingRef.current = false; update('planName')(event); }} onBlur={commitProjectName} />
+              <TextInput id="editor-email" labelText="フォーム編集者のGoogleアカウントのメールアドレス（必須）" helperText={sampleMode ? undefined : 'このGoogleアカウントに編集権限を付与します。'} type="email" autoComplete="email" required value={input.editorEmail} onChange={update('editorEmail')} />
+            </fieldset>
+            <fieldset className="form-maker-fields">
+              <legend>応募者に伝える情報</legend>
+              <p>応募締切日は応募ページに表示されます。回答の受付停止はGoogleフォームで行ってください。</p>
+              <Grid narrow className="form-maker-date-grid">
+                <Column sm={4} md={4} lg={8}><TextInput id="event-date" labelText="実施日（任意）" type="date" value={input.eventDate} onChange={update('eventDate')} /></Column>
+                <Column sm={4} md={4} lg={8}><TextInput id="application-deadline" labelText="応募締切日（任意）" type="date" invalid={Boolean(dateOrderError)} invalidText={dateOrderError} helperText={dateOrderError ? undefined : '実施日以前の日付を入力してください。'} value={input.deadline} onChange={update('deadline')} /></Column>
+              </Grid>
+              <TextArea id="plan-description" labelText="企画の説明（任意）" helperText="集合場所や持ち物、注意事項など" rows={3} maxLength={3000} value={input.description} onFocus={() => setDescriptionFocused(true)} onBlur={() => setDescriptionFocused(false)} onChange={update('description')} />
+            </fieldset>
             {(descriptionFocused || input.description.length >= 2700) && <p className="form-maker-character-count" aria-label={`3,000文字中${input.description.length}文字`}>{input.description.length.toLocaleString('ja-JP')} / 3,000文字</p>}
             {error && <div className="form-maker-submit-error"><InlineNotification kind="error" lowContrast hideCloseButton title={errorTitle} subtitle={error} />{errorNeedsRefresh && <Button kind="ghost" size="sm" renderIcon={Renew} onClick={() => void refresh()}>作成結果を確認</Button>}</div>}
             <OrganizerAnswerFields value={input.organizer} onChange={organizer => setInput(current => { const next = { ...current }; if (organizer) next.organizer = organizer; else delete next.organizer; return next; })} />
