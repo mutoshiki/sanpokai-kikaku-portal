@@ -30,7 +30,7 @@ function startDistServer() {
 }
 
 async function run(browser, width) {
-  const context = await browser.newContext({ viewport: { width, height: 900 } });
+  const context = await browser.newContext({ viewport: { width, height: width <= 390 ? 667 : 900 } });
   const page = await context.newPage();
   await page.addInitScript(() => {
     window.__copiedLinks = [];
@@ -116,6 +116,7 @@ async function run(browser, width) {
   if (await page.getByRole('button', { name: '応募フォームを作成' }).isEnabled()) throw new Error(`${width}px: a deadline after the event date must block form creation`);
   await page.getByLabel('応募締切日（任意）').fill('2026-10-19');
   if (!await page.getByRole('button', { name: '応募フォームを作成' }).isEnabled()) throw new Error(`${width}px: correcting the deadline must allow form creation`);
+  if (width <= 390 && !await page.getByRole('button', { name: '応募フォームを作成' }).isVisible()) throw new Error(`${width}px: required inputs and the submit action are not reachable on a short screen`);
   await page.locator('label[for="include-organizer"]').click();
   await page.getByText('企画者として登録し、抽選では必ず参加する人に含めます。').waitFor();
   await page.locator('label[for="include-organizer"]').click();
