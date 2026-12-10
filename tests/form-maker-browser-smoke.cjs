@@ -32,6 +32,10 @@ function startDistServer() {
 async function run(browser, width) {
   const context = await browser.newContext({ viewport: { width, height: 900 } });
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.__copiedLinks = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { async writeText(value) { window.__copiedLinks.push(value); }, async readText() { return window.__copiedLinks.at(-1) || ''; } } });
+  });
   const errors = [];
   const writes = [];
   const admissionSlots = new Map();
@@ -124,9 +128,16 @@ async function run(browser, width) {
   if (writes.length !== 1) throw new Error(`${width}px: expected one job creation, received ${writes.length}`);
   if (await page.getByLabel('企画名（必須）').count()) throw new Error(`${width}px: completed result should replace the input form`);
   if (await page.locator('.form-maker-job').count()) throw new Error(`${width}px: completed status should be part of the history card`);
-  const copyButton = page.getByRole('button', { name: '応募用リンクをコピー' });
+  const copyButton = page.getByRole('button', { name: '応募リンクをコピー' });
   await copyButton.waitFor();
   if (!await copyButton.evaluate(node => node.classList.contains('cds--btn--primary'))) throw new Error(`${width}px: copying the application link should be the primary action`);
+  await copyButton.click();
+  if (await page.evaluate(() => navigator.clipboard.readText()) !== 'https://docs.google.com/forms/d/FORM-SMOKE/viewform') throw new Error(`${width}px: applicant copy action did not copy the response URL`);
+  await page.getByText('応募リンクをコピーしました', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '幹事用の企画リンクをコピー', exact: true }).click();
+  await page.getByText('企画リンクをコピーしました', { exact: true }).waitFor();
+  const copiedLinks = await page.evaluate(() => window.__copiedLinks);
+  if (copiedLinks.length !== 2 || copiedLinks[1] === copiedLinks[0] || !copiedLinks[1].includes('room=ROOM-SMOKE')) throw new Error(`${width}px: organizer copy action did not copy the project URL (${JSON.stringify(copiedLinks)})`);
   for (const label of ['応募フォームを開く', 'フォームを編集する', '企画ツールを開く', '回答シートを開く']) {
     await page.getByRole('link', { name: new RegExp(label) }).waitFor();
   }

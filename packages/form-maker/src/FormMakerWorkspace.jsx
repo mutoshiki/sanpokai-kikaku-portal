@@ -339,13 +339,13 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
     }
   };
 
-  const copyLink = async (value) => {
+  const copyLink = async (value, audience = '応募') => {
     try {
       await navigator.clipboard.writeText(value);
       setCopyError('');
-      setToast('応募用リンクをコピーしました');
+      setToast(`${audience}リンクをコピーしました`);
     } catch {
-      setCopyError('応募用リンクをコピーできませんでした。「応募フォームを開く」から開き、アドレス欄のURLをコピーしてください。');
+      setCopyError(`${audience}リンクをコピーできませんでした。表示中のリンクを開き、アドレス欄のURLをコピーしてください。`);
     }
   };
 
@@ -402,13 +402,14 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
           {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && <InlineNotification kind="warning" lowContrast hideCloseButton title="フォームはできましたが、設定が一部残っています" subtitle={jobMessage(job)} />}
           {job?.state === 'partial' && job.result?.formUrl === projectFormUrl && unfinishedSteps(job).length > 0 && <ul className="form-maker-incomplete-steps">{unfinishedSteps(job).map(step => <li key={step}>{step}が完了していません。</li>)}</ul>}
           <div className="form-maker-result-links">
-            <Button kind={projectFormLinks.responseCount > 0 && onViewApplicants ? 'tertiary' : 'primary'} size="lg" renderIcon={Copy} onClick={() => copyLink(projectFormUrl)}>応募リンクをコピー</Button>
+            <Button kind={projectFormLinks.responseCount > 0 && onViewApplicants ? 'tertiary' : 'primary'} size="lg" renderIcon={Copy} onClick={() => copyLink(projectFormUrl, '応募')}>応募リンクをコピー</Button>
             {projectFormLinks.responseCount > 0 && onViewApplicants && <Button kind="primary" size="lg" onClick={onViewApplicants}>応募者を見る</Button>}
+            <Button kind="ghost" size="lg" renderIcon={Copy} onClick={() => copyLink(window.location.href, '企画')}>幹事用の企画リンクをコピー</Button>
             <a href={projectFormUrl} target="_blank" rel="noopener noreferrer">応募ページを開く <Launch size={16} aria-hidden="true" /></a>
             {projectFormLinks.editUrl && <a href={projectFormLinks.editUrl} target="_blank" rel="noopener noreferrer">Googleフォームで編集 <Launch size={16} aria-hidden="true" /></a>}
             {projectFormLinks.responseSheetUrl && <a href={projectFormLinks.responseSheetUrl} target="_blank" rel="noopener noreferrer">回答シートを開く <Launch size={16} aria-hidden="true" /></a>}
           </div>
-          {copyError && <p className="form-maker-error" role="alert">コピーできませんでした。「応募ページを開く」からアドレス欄のURLをコピーしてください。</p>}
+          {copyError && <p className="form-maker-error" role="alert">{copyError}</p>}
         </section>}
         {project?.roomId && unresolvedProjectForm && !sampleMode && <InlineNotification kind="warning" lowContrast hideCloseButton title="この企画の応募リンクを確認できません" subtitle="応募フォームは連携済みです。重複作成を防ぐため、この画面から新しいフォームは作成できません。" />}
 
@@ -465,13 +466,14 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
                 <time>{job.result.createdAt || job.createdAt ? `作成日時：${new Intl.DateTimeFormat('ja-JP', { dateStyle: 'medium', timeStyle: 'short' }).format(Number(job.result.createdAt || job.createdAt))}` : '作成日時は不明です'}</time>
               </div>
               <div className="form-maker-result-links">
-                <Button kind={job.state === 'completed' ? 'primary' : 'tertiary'} size="lg" renderIcon={Copy} onClick={() => copyLink(job.result.formUrl)}>応募用リンクをコピー</Button>
+                <Button kind={job.state === 'completed' ? 'primary' : 'tertiary'} size="lg" renderIcon={Copy} onClick={() => copyLink(job.result.formUrl, '応募')}>応募リンクをコピー</Button>
+                {shouldShowProjectToolLink(project) && job.result.projectUrl && <Button kind="ghost" size="lg" renderIcon={Copy} onClick={() => copyLink(projectUrlWithHandoffCapability(job.result.projectUrl, session.getHandoffToken(job.jobId)), '企画')}>幹事用の企画リンクをコピー</Button>}
                 <a href={job.result.formUrl} target="_blank" rel="noopener noreferrer">応募フォームを開く <Launch size={16} aria-hidden="true" /></a>
                 {job.result.editUrl && <a href={job.result.editUrl} target="_blank" rel="noopener noreferrer">フォームを編集する <Launch size={16} aria-hidden="true" /></a>}
                 {shouldShowProjectToolLink(project) && job.result.projectUrl && <a href={projectUrlWithHandoffCapability(job.result.projectUrl, session.getHandoffToken(job.jobId))} target="_blank" rel="noopener noreferrer" aria-label="企画ツールを開く（新しいタブ）">企画ツールを開く <Launch size={16} aria-hidden="true" /></a>}
                 {job.result.responseSheetUrl && <a href={job.result.responseSheetUrl} target="_blank" rel="noopener noreferrer">回答シートを開く <Launch size={16} aria-hidden="true" /></a>}
               </div>
-              {copyError && <p className="form-maker-error" role="alert">コピーできませんでした。「応募フォームを開く」から開き、アドレス欄のURLをコピーしてください。</p>}
+              {copyError && <p className="form-maker-error" role="alert">{copyError}</p>}
               {!project && <Button className="form-maker-another-button" kind="tertiary" size="sm" onClick={startAnotherForm}>別のフォームを作る</Button>}
             </li>}
             {visibleHistory.map((item) => <li key={item.formId}>
