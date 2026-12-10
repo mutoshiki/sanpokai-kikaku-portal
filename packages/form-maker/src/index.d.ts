@@ -23,10 +23,11 @@ export const FormMakerWorkspace: ComponentType<{
   session?: FormMakerSession;
   createProjectLink?: (input: Record<string, string>) => Promise<FormMakerProject | null>;
   linkedForm?: Record<string, unknown> | null;
-  applicationSnapshot?: { linked?: boolean; formUrl?: string; responseCount?: number } | null;
+  applicationSnapshot?: { linked?: boolean; formUrl?: string; responseCount?: number | null } | null;
   active?: boolean;
   sampleMode?: boolean;
   onNotice?: (message: string) => void;
+  onViewApplicants?: () => void;
   onHandoffReady?: (value: { roomId: string; jobId: string; token: string }) => void;
   onProjectNameChange?: (name: string) => void;
 }>;
