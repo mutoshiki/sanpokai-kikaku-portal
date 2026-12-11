@@ -102,7 +102,7 @@ async function main() {
     await frame.getByRole('heading', { name: '保存済みフォーム' }).waitFor();
     await page.evaluate(() => { document.getElementById('child').contentWindow.__qaFailHistoryStorage = true; });
     await frame.getByLabel('企画名').fill('履歴保存失敗時の企画');
-    await frame.getByLabel('編集者のメールアドレス').fill('test@example.org');
+    await frame.getByLabel('編集者メールアドレス（必須）').fill('test@example.org');
     await frame.getByRole('button', { name: 'Googleフォームを作成' }).click();
     await frame.locator('#result').waitFor({ state: 'visible', timeout: 1000 }).catch(() => undefined);
     if (!await frame.locator('#result').isVisible()) {
