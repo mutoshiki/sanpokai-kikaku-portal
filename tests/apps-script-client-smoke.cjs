@@ -73,12 +73,12 @@ async function main() {
     if (darkTheme !== 'g100') throw new Error(`Dark theme preference was not applied: ${darkTheme}`);
     const darkBackground = await frame.locator('body').evaluate(node => getComputedStyle(node).backgroundColor);
     if (darkBackground !== 'rgb(22, 22, 22)') throw new Error(`Dark theme did not reach the Apps Script UI: ${darkBackground}`);
-    await noChannelFrame.getByLabel('企画名（必須）').waitFor();
+    await noChannelFrame.getByLabel('企画名').waitFor();
     const noChannelTheme = await noChannelFrame.locator('html').getAttribute('data-theme');
     if (noChannelTheme !== 'white') throw new Error(`Explicit light theme preference was not applied: ${noChannelTheme}`);
     const noChannelReady = await page.evaluate(() => window.__messages.some(message => message.frame === 'no-channel' && message.type === 'history-ready'));
     if (noChannelReady) throw new Error('Apps Script announced history readiness without a host channel');
-    await page.frameLocator('#untrusted-parent').getByLabel('企画名（必須）').waitFor();
+    await page.frameLocator('#untrusted-parent').getByLabel('企画名').waitFor();
     const untrustedParentReady = await page.evaluate(() => window.__messages.some(message => message.frame === 'untrusted-parent' && message.type === 'history-ready'));
     if (untrustedParentReady) throw new Error('Apps Script disclosed history to an untrusted embedding origin');
     await page.evaluate(({ host, channel }) => {
@@ -101,7 +101,7 @@ async function main() {
     }, { channel: CHANNEL, host: HOST });
     await frame.getByRole('heading', { name: '保存済みフォーム' }).waitFor();
     await page.evaluate(() => { document.getElementById('child').contentWindow.__qaFailHistoryStorage = true; });
-    await frame.getByLabel('企画名（必須）').fill('履歴保存失敗時の企画');
+    await frame.getByLabel('企画名').fill('履歴保存失敗時の企画');
     await frame.getByLabel('編集者メールアドレス（必須）').fill('test@example.org');
     await frame.getByRole('button', { name: 'Googleフォームを作成' }).click();
     await frame.locator('#result').waitFor({ state: 'visible', timeout: 1000 }).catch(() => undefined);

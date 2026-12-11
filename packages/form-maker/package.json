@@ -1,6 +1,6 @@
 {
   "name": "@sanpokai/form-maker-workspace",
-  "version": "1.0.16",
+  "version": "1.0.20",
   "type": "module",
   "scripts": {
     "build": "vite build --config vite.config.js && node scripts/copy-types.js",

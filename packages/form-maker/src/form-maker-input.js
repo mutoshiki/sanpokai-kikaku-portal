@@ -10,6 +10,11 @@ export const INITIAL_FORM_MAKER_INPUT = Object.freeze({
 
 const editableFields = Object.keys(INITIAL_FORM_MAKER_INPUT);
 
+export function getApplicationDateOrderError({ eventDate = '', deadline = '' } = {}) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || !/^\d{4}-\d{2}-\d{2}$/.test(deadline)) return '';
+  return deadline > eventDate ? '応募締切日は実施日以前の日付にしてください。' : '';
+}
+
 function editableValues(source) {
   return Object.fromEntries(editableFields
     .filter((key) => source && Object.hasOwn(source, key))

@@ -17,10 +17,12 @@ export function resolveProjectFormLinks(applicationSnapshot, jobResult) {
   const resultMatches = Boolean(formUrl && resultFormUrl === formUrl);
   const editCandidate = resultMatches ? safeGoogleUrl(jobResult?.editUrl, 'edit-form') : '';
   const sheetCandidate = resultMatches ? safeGoogleUrl(jobResult?.responseSheetUrl, 'response-sheet') : '';
+  const rawResponseCount = applicationSnapshot?.responseCount;
+  const numericResponseCount = rawResponseCount === undefined || rawResponseCount === null ? null : Number(rawResponseCount);
   return {
     formUrl,
     linked: applicationSnapshot?.linked === true,
-    responseCount: Math.max(0, Number(applicationSnapshot?.responseCount) || 0),
+    responseCount: numericResponseCount !== null && Number.isFinite(numericResponseCount) ? Math.max(0, numericResponseCount) : null,
     editUrl: editCandidate,
     responseSheetUrl: sheetCandidate,
   };
