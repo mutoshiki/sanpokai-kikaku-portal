@@ -66,6 +66,29 @@ test('rejects jobs not in queued state and does not enqueue them', async () => {
   } finally { globalThis.fetch = fetchImpl; }
 });
 
+test('validates the template field before dispatching the queued job', async () => {
+  const token = jwt({ aud: 'sanpokai-tool', iss: 'https://securetoken.google.com/sanpokai-tool', sub: 'user_123', exp: Math.floor(Date.now() / 1000) + 3600 });
+  const fetchImpl = globalThis.fetch;
+  const jobId = 'job_1234567890123456';
+  let sends = 0;
+  try {
+    for (const [input, status] of [
+      [{ eventType: 'outing', deadline: '2026-12-28' }, 202],
+      [{ eventType: 'other', deadline: '2026-12-28' }, 400],
+      [{ eventType: ['ski'], deadline: '2026-12-28' }, 400],
+      [{ eventType: 'hike' }, 400],
+      [{ eventType: 'ski', deadline: '2026-12-28', organizer: {} }, 400],
+    ]) {
+      globalThis.fetch = async () => Response.json({ jobId, state: 'queued', input });
+      const response = await worker.fetch(new Request('https://worker.test/v1/form-creation-jobs', {
+        method: 'POST', headers: { origin, authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ jobId }),
+      }), env({ JOBS: { send: async () => { sends += 1; } } }));
+      assert.equal(response.status, status);
+    }
+    assert.equal(sends, 1);
+  } finally { globalThis.fetch = fetchImpl; }
+});
+
 test('signs queue delivery payload without including the form input', async () => {
   const delivered = [];
   const message = { body: { uid: 'user_123', jobId: 'job_1234567890123456' }, ack() { delivered.push('ack'); }, retry() { delivered.push('retry'); } };

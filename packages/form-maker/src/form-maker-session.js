@@ -1,4 +1,5 @@
 import { canonicalOrganizer } from './organizer-input.js';
+import { isFormMakerEventType } from './form-maker-input.js';
 
 const AUTH_CACHE_KEY = 'sanpokai-form-maker-auth-v1';
 const HANDOFF_TOKEN_KEY_PREFIX = 'sanpokai-form-maker-handoff-capability-v1:';
@@ -44,6 +45,12 @@ function canonicalInput(input) {
   if (!EMAIL_PATTERN.test(value.editorEmail) || value.editorEmail.length > 254) throw new Error('メールアドレスを正しく入力してください。');
   if (value.eventDate.length > 40 || value.deadline.length > 40) throw new Error('日付を正しく入力してください。');
   if (value.description.length > 3000) throw new Error('企画の説明は3,000文字以内で入力してください。');
+  if (input?.eventType !== undefined) {
+    if (!isFormMakerEventType(input.eventType)) throw new Error('企画タイプを確認してください。');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value.deadline)) throw new Error('応募締切日を入力してください。');
+    if (input.organizer != null) throw new Error('この企画タイプでは企画者の回答を同時に登録できません。');
+    value.eventType = input.eventType;
+  }
   if (input?.organizer != null) value.organizer = canonicalOrganizer(input.organizer);
   const targetRoomId = String(input?.targetRoomId || '').trim();
   const targetRoomJobId = String(input?.targetRoomJobId || '').trim();
@@ -329,11 +336,14 @@ export function createFormMakerSession({
     if (targetRoomId && targetRoomJobId !== jobId) throw new Error('企画への連携予約が一致しません。企画画面からフォームメーカーを開き直してください。');
     delete cleanInput.targetRoomJobId;
     delete cleanInput.targetRoomCapability;
+    const eventType = cleanInput.eventType;
+    delete cleanInput.eventType;
     const jobInput = { ...cleanInput, handoffTokenHash: await hashHandoffToken(handoffToken, cryptoApi) };
     if (targetRoomId) {
       jobInput.targetRoomId = targetRoomId;
       jobInput.targetRoomCapabilityHash = await hashHandoffToken(targetRoomCapability, cryptoApi);
     }
+    if (eventType) jobInput.eventType = eventType;
     const canonical = JSON.stringify(jobInput);
     const digest = await cryptoApi.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
     const inputHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');

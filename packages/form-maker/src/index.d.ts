@@ -1,9 +1,13 @@
 import type { ComponentType } from 'react';
 
+export type FormMakerEventType = 'hike' | 'ski' | 'outing';
+
 export interface FormMakerProject {
   roomId: string;
   projectName?: string;
   eventDate?: string;
+  deadline?: string;
+  eventType?: FormMakerEventType;
   jobId?: string;
   token?: string;
   debugSample?: boolean;

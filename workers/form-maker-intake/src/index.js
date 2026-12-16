@@ -1,5 +1,6 @@
 const JOB_ID_RE = /^[A-Za-z0-9_-]{16,80}$/;
 const UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const EVENT_TYPES = new Set(['hike', 'ski', 'outing']);
 
 function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -54,6 +55,10 @@ async function dispatch(request, env) {
   if (!response.ok) return json({ error: response.status === 401 || response.status === 403 ? 'unauthorized' : 'firebase_unavailable' }, response.status === 401 || response.status === 403 ? 403 : 503);
   const job = await response.json().catch(() => null);
   if (!job || job.jobId !== jobId || job.state !== 'queued') return json({ error: 'job_not_queued' }, 409);
+  const input = job.input;
+  if (input?.eventType !== undefined && (!EVENT_TYPES.has(input.eventType) ||
+      typeof input.deadline !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.deadline) ||
+      input.organizer != null)) return json({ error: 'invalid_template_input' }, 400);
 
   try { await env.JOBS.send({ uid, jobId }); }
   catch { return json({ error: 'dispatch_unavailable' }, 503); }

@@ -1,4 +1,5 @@
 import { organizerDraft } from './organizer-input.js';
+import { isFormMakerEventType } from './form-maker-input.js';
 
 const ROOM_ID = /^[A-Za-z0-9_-]{6,80}$/;
 const JOB_ID = /^[a-f0-9]{32}$/;
@@ -33,6 +34,7 @@ function cleanInput(value) {
     if (typeof value[field] === 'string') result[field] = value[field].slice(0, field === 'description' ? 3000 : field === 'planName' ? 100 : 254);
   }
   if (value.organizer) result.organizer = organizerDraft(value.organizer);
+  if (isFormMakerEventType(value.eventType)) result.eventType = value.eventType;
   return result;
 }
 
