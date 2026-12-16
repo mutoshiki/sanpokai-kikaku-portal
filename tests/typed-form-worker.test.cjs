@@ -313,3 +313,53 @@ test('renamed and reordered questions retain applicant and handoff meaning throu
   worker.formMakerParseHandoffResponseKeys_ = () => ['response'];
   assert.equal(worker.formMakerSelectHandoffResponses_([response], 'response', metadata)[0].name, '応募者');
 });
+
+test('typed worker snapshots backfill the Google response form ID without changed applicants', () => {
+  const publishedUrl = 'https://docs.google.com/forms/d/e/public-id/viewform';
+  const metadata = {
+    formId: 'editor-form_ID',
+    projectId: 'PROJECT1',
+    typedItemTitles: {},
+    responseCursorMs: Date.now(),
+    lastFullRefreshAtMs: Date.now(),
+  };
+  const form = {
+    getPublishedUrl: () => publishedUrl,
+    getResponses: () => [],
+    getTitle: () => 'Test',
+  };
+  const writes = [];
+  const worker = createWorker({
+    FormApp: { openById: () => form },
+    Utilities: { DigestAlgorithm: {}, Charset: {}, computeDigest: () => [0] },
+  });
+  let snapshot = {
+    kind: 'formApplicationSync',
+    formUrl: publishedUrl,
+    applicants: {},
+  };
+  metadata.lastApplicantsHash = worker.managedApplicationFingerprint_({});
+  worker.readManagedFormImport_ = () => metadata;
+  worker.writeManagedFormImport_ = () => {};
+  worker.firebaseGetJson_ = () => ({ value: snapshot });
+  worker.firebasePatchJson_ = (path, value) => {
+    writes.push(path);
+    snapshot = value;
+  };
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), true);
+  assert.equal(snapshot.formId, metadata.formId);
+  assert.deepEqual(writes, ['rooms/PROJECT1/meta/applicationSync']);
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), false);
+  assert.equal(writes.length, 1);
+  assert.equal(worker.buildManagedProjectRoom_(metadata, Date.now()).meta.applicationSync.formId, metadata.formId);
+
+  delete metadata.typedItemTitles;
+  worker.syncManagedFormImportById_(metadata.formId, null, true, true);
+  assert.equal(Object.hasOwn(snapshot, 'formId'), false);
+  assert.equal(Object.hasOwn(worker.buildManagedProjectRoom_(metadata, Date.now()).meta.applicationSync, 'formId'), false);
+
+  metadata.typedItemTitles = {};
+  metadata.formId = 'unsafe/id';
+  worker.syncManagedFormImportById_(metadata.formId, null, true, true);
+  assert.equal(Object.hasOwn(snapshot, 'formId'), false);
+});

@@ -1423,7 +1423,7 @@ function setupManagedFormResponseSync_(form, data, jobContext) {
   let syncWarning = '';
   try {
     const token = jobContext.workerIdToken;
-    const room = ensureManagedProjectRoom_({ projectId, planName: data.planName, eventDate: data.eventDate, formId: form.getId() }, token);
+    const room = ensureManagedProjectRoom_({ projectId, planName: data.planName, eventDate: data.eventDate, formId: form.getId(), typedItemTitles: jobContext.typedItemTitles }, token);
     if (room.state === 'ready') {
       syncManagedFormImportById_(form.getId(), token, true, true);
       syncEnabled = true;
@@ -1687,6 +1687,7 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
 
   const form = FormApp.openById(metadata.formId);
   const publishedFormUrl = formMakerPublicFormUrl_(form.getPublishedUrl());
+  const responsesFormId = formMakerResponsesFormId_(metadata);
   if (typeof form.isAcceptingResponses === 'function' && !form.isAcceptingResponses() && typeof cleanupClosedManagedFormSubmitTrigger_ === 'function') {
     cleanupClosedManagedFormSubmitTrigger_(metadata.formId, form);
   }
@@ -1739,7 +1740,7 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
   const nextCursorMs = fullRefresh
     ? Math.max(latestResponseMs, now)
     : Math.max(previousCursorMs, latestResponseMs);
-  if (!fullRefresh && metadata.lastApplicantsHash === applicantsHash && existingSync?.formUrl === publishedFormUrl) {
+  if (!fullRefresh && metadata.lastApplicantsHash === applicantsHash && existingSync?.formUrl === publishedFormUrl && (!responsesFormId || existingSync.formId === responsesFormId)) {
     metadata.responseCursorMs = nextCursorMs;
     metadata.lastSyncedAtMs = now;
     writeManagedFormImport_(metadata);
@@ -1753,6 +1754,7 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
     title: String(metadata.planName || form.getTitle() || '').slice(0, 200),
     eventDate: cleanText_(metadata.eventDate, 30),
     formUrl: publishedFormUrl,
+    ...(responsesFormId ? { formId: responsesFormId } : {}),
     responseCount: Object.keys(applicants).length,
     handoffVersion: Number(metadata.handoffVersion || 0),
     syncedAt: now,
@@ -1888,6 +1890,7 @@ function buildManagedProjectRoom_(metadata, now) {
   const projectId = validateManagedProjectId_(metadata.projectId);
   const planName = metadata.planName || '';
   const eventDate = metadata.eventDate || '';
+  const responsesFormId = formMakerResponsesFormId_(metadata);
   return {
     schemaVersion: 6,
     roomName: String(planName).slice(0, 200),
@@ -1908,12 +1911,18 @@ function buildManagedProjectRoom_(metadata, now) {
         title: String(planName).slice(0, 200),
         eventDate: cleanText_(eventDate, 30),
         formUrl: formMakerPublicFormUrl_(FormApp.openById(metadata.formId).getPublishedUrl()),
+        ...(responsesFormId ? { formId: responsesFormId } : {}),
         responseCount: 0,
         syncedAt: now,
         applicants: {}
       }
     }
   };
+}
+
+function formMakerResponsesFormId_(metadata) {
+  const id = metadata.formId;
+  return metadata.typedItemTitles && typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : '';
 }
 
 function formMakerPublicFormUrl_(value) {
