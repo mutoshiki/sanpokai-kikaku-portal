@@ -217,10 +217,11 @@ function formMakerProcessJob_(job) {
       formMakerFinishJob_(job, 'unknown', 'resource_creation_outcome_unknown');
       return { state: 'unknown', errorCode: 'resource_creation_outcome_unknown' };
     }
-    if (!form && Number(job.protocolVersion) === 2 && journal.stage !== 'unknown') {
+    const configured = !job.input.eventType || journal.stepResults && journal.stepResults.form === 'completed';
+    if ((!form || !configured) && Number(job.protocolVersion) === 2 && journal.stage !== 'unknown') {
       try { formMakerCompleteProjectRoomLink_(job, 'failed'); } catch (_) { /* Keep the original safe failure; an uncertain reservation stays locked. */ }
     }
-    if (form) {
+    if (form && configured) {
       // Reconcile a possibly accepted organizer response before caching a terminal partial.
       // EnsureOrganizer refuses to submit again once this journal is marked submitting.
       if (job.input.organizer && ['submitting', 'submitted'].indexOf(journal.organizerStage) >= 0) {
@@ -252,30 +253,50 @@ function formMakerRunCreationSteps_(job, existingJournal) {
   if (Number(job.protocolVersion) === 2) formMakerClaimProjectRoomLink_(job);
   const marker = FORM_MAKER_CREATION_MARKER_PREFIX + job.jobId;
   let form = formMakerRecoverFormFromJournal_(job, journal);
+  const qrTemplate = input.eventType && (!journal.stepResults || journal.stepResults.form !== 'completed')
+    ? formMakerReadQrTemplate_() : null;
 
   if (!form) {
     if (journal.stage === 'creating_form' || journal.stage === 'unknown') throw new Error('resource_creation_outcome_unknown');
     const projectId = input.targetRoomId || journal.projectId || generateManagedProjectId_();
-    journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
-      stage: 'creating_form', marker: marker, projectId: projectId, inputHash: job.inputHash,
-      stepResults: { form: 'unknown', sharing: 'skipped', responses: 'skipped', project: 'unknown', sync: 'skipped' },
-    });
-    const temporaryTitle = cleanText_(input.planName, 100) + ' 応募フォーム [' + marker + ']';
-    form = FormApp.create(temporaryTitle);
-    journal = formMakerWriteCreationJournal_(job.uid, job.jobId, { stage: 'form_created', formId: form.getId() });
-    DriveApp.getFileById(form.getId()).setName(cleanText_(input.planName, 100) + ' 応募フォーム');
+    const title = input.eventType ? formMakerTypedTitle_(input) : cleanText_(input.planName, 100) + ' 応募フォーム';
+    const stepResults = { form: 'unknown', sharing: 'skipped', responses: 'skipped', project: 'unknown', sync: 'skipped' };
+    if (qrTemplate) {
+      form = formMakerClaimQrStarter_(job, qrTemplate);
+      journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
+        stage: 'form_created', formId: form.getId(), projectId: projectId, inputHash: job.inputHash, stepResults: stepResults,
+      });
+    } else {
+      journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
+        stage: 'creating_form', marker: marker, projectId: projectId, inputHash: job.inputHash,
+        stepResults: stepResults,
+      });
+      form = FormApp.create(title + ' [' + marker + ']');
+      journal = formMakerWriteCreationJournal_(job.uid, job.jobId, { stage: 'form_created', formId: form.getId() });
+    }
+    if (!qrTemplate) DriveApp.getFileById(form.getId()).setName(title);
   }
 
   if (!journal.stepResults || journal.stepResults.form !== 'completed') {
-    configureApplicationForm_(form, input);
+    const upload = qrTemplate ? configureTypedApplicationForm_(form, input, qrTemplate.upload) : null;
+    if (!qrTemplate) configureApplicationForm_(form, input);
     journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
-      stage: 'form_configured', stepResults: Object.assign({}, journal.stepResults || {}, { form: 'completed' }),
+      stage: 'form_configured',
+      ...(upload ? { qrUploadFolderId: upload.folderId } : {}),
+      stepResults: Object.assign({}, journal.stepResults || {}, { form: 'completed' }),
     });
   }
 
   let editorResult = { granted: Boolean(journal.formEditorGranted), method: journal.formEditorMethod || '', warning: '' };
   if (!journal.stepResults || journal.stepResults.sharing !== 'completed') {
     editorResult = grantEditorAccess_(form, input.editorEmail);
+    if (input.eventType && editorResult.granted) {
+      try {
+        DriveApp.getFolderById(journal.qrUploadFolderId).addViewer(input.editorEmail);
+      } catch (_) {
+        editorResult = { granted: false, method: '', warning: '' };
+      }
+    }
     journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
       stage: 'form_shared', formEditorGranted: Boolean(editorResult.granted), formEditorMethod: editorResult.method || '',
       stepResults: Object.assign({}, journal.stepResults || {}, { sharing: editorResult.granted ? 'completed' : 'failed' }),
@@ -378,6 +399,7 @@ function formMakerPartialResult_(job, journal, form, errorCode) {
 
 function formMakerClassifyCreationError_(error) {
   const message = String(error && error.message || '');
+  if (/^qr_template_(missing|invalid|unavailable|stock_empty)$/.test(message)) return message;
   if (/resource_creation_outcome_unknown/.test(message)) return 'resource_creation_outcome_unknown';
   if (/HTTP 401|HTTP 403|identity mismatch|not provisioned/i.test(message)) return 'firebase_auth';
   if (/quota|too many/i.test(message)) return 'quota';
@@ -584,6 +606,162 @@ function formMakerWorkerRequest_(method, path, options) {
 
 // ===== form-support.gs =====
 // Curated worker-only helpers mirrored from コード.js. UI endpoints and anonymous auth are intentionally excluded.
+const FORM_MAKER_EVENT_LABELS = Object.freeze({ hike: '登山', ski: 'スキー', outing: 'お出かけ' });
+const FORM_MAKER_QR_TITLE = 'LINEのQRコード';
+const FORM_MAKER_QR_HELP = '山歩会のLINEグループに参加していない方は、ご自身のLINEのQRコードのスクリーンショットを添付してください。';
+const FORM_MAKER_TYPED_NAME = '氏名（フルネーム）';
+const FORM_MAKER_TYPED_DRIVER = '車出しは可能ですか？';
+const FORM_MAKER_TYPED_SEATS = '乗車可能人数（運転手を含む）';
+const FORM_MAKER_TOTAL_SEATS_PATTERN = '^[1-9][0-9]*$';
+const FORM_MAKER_QR_CLAIM_PREFIX = 'SANPO_FORM_MAKER_QR_FOLDER_CLAIM_';
+
+function formMakerTypedTitle_(data) {
+  const name = cleanText_(data.planName, 100);
+  const suffix = FORM_MAKER_EVENT_LABELS[data.eventType] + '企画';
+  return '【山歩会】' + (name.endsWith(suffix) ? name : name + suffix) + ' 応募フォーム';
+}
+
+function formMakerReadQrTemplate_() {
+  const id = String(PropertiesService.getScriptProperties().getProperty('SANPO_FORM_MAKER_QR_TEMPLATE_ID') || '').trim();
+  if (!id) throw new Error('qr_template_missing');
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('qr_template_invalid');
+  return formMakerReadPrivateQrStarter_(id);
+}
+
+function formMakerReadPrivateQrStarter_(id) {
+  let file;
+  let form;
+  try {
+    file = DriveApp.getFileById(id);
+    form = FormApp.openById(id);
+  } catch (_) {
+    throw new Error('qr_template_unavailable');
+  }
+  if (file.getMimeType() !== 'application/vnd.google-apps.form' || file.getSharingAccess() !== DriveApp.Access.PRIVATE ||
+      file.getEditors().length || file.getViewers().length || !form.supportsAdvancedResponderPermissions() ||
+      form.isPublished() || form.isAcceptingResponses() || form.getResponses().length) throw new Error('qr_template_invalid');
+  return { id: id, form: form, upload: formMakerReadQrUpload_(id) };
+}
+
+/** Each restored form and its Drive upload folder can be allocated to only one job. */
+function formMakerClaimQrStarter_(job, template) {
+  const properties = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) throw new Error('creation_journal_busy');
+  try {
+    const state = properties.getProperties();
+    let ids;
+    try {
+      ids = JSON.parse(state.SANPO_FORM_MAKER_QR_STARTER_IDS || '[]');
+    } catch (_) {
+      throw new Error('qr_template_invalid');
+    }
+    if (!Array.isArray(ids) || ids.some(function (id) { return typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id) || id === template.id; })) {
+      throw new Error('qr_template_invalid');
+    }
+    const claims = Object.keys(state).filter(function (key) { return key.startsWith(FORM_MAKER_QR_CLAIM_PREFIX); })
+      .map(function (key) { return Object.assign({ folderId: key.slice(FORM_MAKER_QR_CLAIM_PREFIX.length) }, JSON.parse(state[key])); });
+    const existing = claims.find(function (claim) { return claim.uid === job.uid && claim.jobId === job.jobId; });
+    if (existing) {
+      const starter = formMakerReadPrivateQrStarter_(existing.formId);
+      if (starter.upload.folderId !== existing.folderId) throw new Error('qr_template_invalid');
+      return starter.form;
+    }
+    const id = ids.find(function (candidate) { return !claims.some(function (claim) { return claim.formId === candidate; }); });
+    if (!id) throw new Error('qr_template_stock_empty');
+    const starter = formMakerReadPrivateQrStarter_(id);
+    formMakerAssertPrivateQrFolder_(starter.upload.folderId, template.upload.folderId);
+    const claimKey = FORM_MAKER_QR_CLAIM_PREFIX + starter.upload.folderId;
+    if (Object.prototype.hasOwnProperty.call(state, claimKey)) throw new Error('qr_template_invalid');
+    properties.setProperty(claimKey, JSON.stringify({ uid: job.uid, jobId: job.jobId, formId: id }));
+    return starter.form;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function formMakerAssertPrivateQrFolder_(folderId, templateFolderId) {
+  if (folderId === templateFolderId) throw new Error('qr_template_invalid');
+  const folder = DriveApp.getFolderById(folderId);
+  if (folder.getSharingAccess() !== DriveApp.Access.PRIVATE || folder.getEditors().length || folder.getViewers().length) {
+    throw new Error('qr_template_invalid');
+  }
+}
+
+function formMakerReadQrUpload_(id) {
+  let schema;
+  try {
+    const response = UrlFetchApp.fetch('https://forms.googleapis.com/v1/forms/' + encodeURIComponent(id), {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true,
+    });
+    if (response.getResponseCode() !== 200) throw new Error('forms_get_failed');
+    schema = JSON.parse(response.getContentText());
+  } catch (_) {
+    throw new Error('qr_template_unavailable');
+  }
+  const items = schema.items || [];
+  const question = items[0] && items[0].questionItem && items[0].questionItem.question;
+  const upload = question && question.fileUploadQuestion;
+  if (items.length !== 1 || items[0].title !== FORM_MAKER_QR_TITLE || !upload || question.required ||
+      !Array.isArray(upload.types) || upload.types.length !== 1 || upload.types[0] !== 'IMAGE' ||
+      !upload.folderId || schema.linkedSheetId || (schema.settings && schema.settings.quizSettings && schema.settings.quizSettings.isQuiz)) {
+    throw new Error('qr_template_invalid');
+  }
+  return upload;
+}
+
+function configureTypedApplicationForm_(form, data, templateUpload) {
+  form.setAcceptingResponses(false);
+  const upload = formMakerReadQrUpload_(form.getId());
+  const items = form.getItems();
+  const qr = items[0];
+  if (items.length !== 1 ||
+      qr.getType() !== FormApp.ItemType.FILE_UPLOAD || qr.getTitle() !== FORM_MAKER_QR_TITLE) throw new Error('qr_template_invalid');
+  formMakerAssertPrivateQrFolder_(upload.folderId, templateUpload.folderId);
+
+  const description = ['参加を希望する方は、以下の項目に回答してください。', '', '応募締切：' + formatDateTime_(data.deadline)];
+  if (data.eventDate) description.push('開催日：' + formatDate_(data.eventDate));
+  if (data.description) description.push('', data.description);
+  const title = formMakerTypedTitle_(data);
+  DriveApp.getFileById(form.getId()).setName(title);
+  form.setTitle(title);
+  form.setDescription(description.join('\n'));
+  form.setConfirmationMessage('回答ありがとうございました！\n企画担当者からの連絡をお待ちください。');
+  form.setShuffleQuestions(false);
+  form.setPublishingSummary(false);
+  form.addTextItem().setTitle(FORM_MAKER_TYPED_NAME).setRequired(true);
+  form.addMultipleChoiceItem().setTitle('学年').setChoiceValues(['1年', '2年', '3年', '4年', '大学院生', 'その他']).setRequired(true);
+  form.addMultipleChoiceItem().setTitle('所属キャンパス').setChoiceValues(['松本', '長野（工学）', '長野（教育）', '上田', '伊那']).setRequired(true);
+  form.addTextItem().setTitle('LINEの表示名').setHelpText('企画のLINEグループへの招待に使用します。').setRequired(true);
+  qr.setHelpText(FORM_MAKER_QR_HELP);
+  form.moveItem(qr, 4);
+  const driver = form.addMultipleChoiceItem().setTitle(FORM_MAKER_TYPED_DRIVER).setRequired(true);
+  const carPage = form.addPageBreakItem().setTitle('車出しについて');
+  form.addTextItem().setTitle(FORM_MAKER_TYPED_SEATS).setRequired(true)
+    .setValidation(FormApp.createTextValidation().requireTextMatchesPattern(FORM_MAKER_TOTAL_SEATS_PATTERN)
+      .setHelpText('運転手を含む人数を半角の正の整数で入力してください。').build());
+  const eventPage = form.addPageBreakItem().setTitle('参加について');
+  driver.setChoices([driver.createChoice('可能', carPage), driver.createChoice('不可', eventPage)]);
+  if (data.eventType === 'hike') {
+    form.addMultipleChoiceItem().setTitle('登山経験').setChoiceValues(['初心者', '経験者']).setRequired(true);
+    form.addMultipleChoiceItem().setTitle('体力への自信').setChoiceValues(['ある', '普通', 'あまりない']).setRequired(true);
+  }
+  if (data.eventType === 'ski') {
+    form.addMultipleChoiceItem().setTitle('滑走種目').setChoiceValues(['スキー', 'スノーボード']).setRequired(true);
+    form.addMultipleChoiceItem().setTitle('滑走レベル').setChoiceValues(['初心者（初めて滑る）', '初級者', '中級者', '上級者']).setRequired(true);
+    const rental = form.addMultipleChoiceItem().setTitle('レンタル品は必要ですか？').setRequired(true);
+    const rentalPage = form.addPageBreakItem().setTitle('レンタルについて');
+    form.addCheckboxItem().setTitle('レンタル希望').setChoiceValues(['板', 'ブーツ', 'ウェア']).setRequired(true);
+    const notesPage = form.addPageBreakItem().setTitle('備考');
+    rental.setChoices([rental.createChoice('必要', rentalPage), rental.createChoice('レンタル不要', notesPage)]);
+  }
+  form.addParagraphTextItem().setTitle('その他・備考').setHelpText('企画者に伝えておきたいことがあれば記入してください。');
+  if (form.supportsAdvancedResponderPermissions() && !form.isPublished()) form.setPublished(true);
+  form.setAcceptingResponses(true);
+  return upload;
+}
+
 function configureApplicationForm_(form, data) {
   form.setDescription(buildDescription_(data));
   form.setConfirmationMessage('回答ありがとうございました！\n企画担当者からの連絡をお待ちください。');
@@ -768,11 +946,11 @@ function formMakerSelectHandoffResponses_(formResponses, responseKeyCsv, metadat
     response.getItemResponses().forEach(function (itemResponse) {
       const item = itemResponse.getItem && itemResponse.getItem();
       const title = String(item && item.getTitle && item.getTitle() || '').trim();
-      if (!title) return;
+      if (!title || title === FORM_MAKER_QR_TITLE) return;
       const value = itemResponse.getResponse();
       answers[title] = Array.isArray(value) ? value.join(', ') : String(value == null ? '' : value).trim();
     });
-    const name = String(answers['氏名'] || answers['名前'] || '').trim().slice(0, 120);
+    const name = String(answers[FORM_MAKER_TYPED_NAME] || answers['氏名'] || answers['名前'] || '').trim().slice(0, 120);
     const studentIdTitle = Object.keys(answers).find(function (title) { return /^(学籍番号|学生番号|学籍ID|student\s*id)$/i.test(title); });
     selected[key] = { studentId: String(studentIdTitle ? answers[studentIdTitle] : '').trim().slice(0, 80), name: name };
     selectedTimes[key] = submittedAt;
@@ -1534,6 +1712,8 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
           updatedAt: Number(item.updatedAt || 0)
         };
         if (item.isOrganizer === true) applicants[key].isOrganizer = true;
+        const lineDisplayName = cleanText_(item.lineDisplayName, 120);
+        if (lineDisplayName) applicants[key].lineDisplayName = lineDisplayName;
       });
     }
   }
@@ -1603,6 +1783,7 @@ function managedApplicationFingerprint_(applicants) {
       capacity: Number(item.capacity || 0),
       updatedAt: Number(item.updatedAt || 0),
     };
+    if (item.lineDisplayName) canonical[key].lineDisplayName = String(item.lineDisplayName);
     if (item.isOrganizer === true) canonical[key].isOrganizer = true;
   });
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(canonical), Utilities.Charset.UTF_8);
@@ -1745,15 +1926,16 @@ function formMakerProjectRoomMeta_(room) {
 }
 
 /**
- * Deliberately whitelist only the fields needed for planning. Student number,
- * department, LINE name, free text and car notes stay only in Google Forms/Sheets.
+ * Whitelist planning fields and the LINE display name for the official templates.
+ * Student number, legacy LINE names, QR uploads and free text stay in Google.
  */
 
 function normalizeManagedFormResponse_(formResponse, metadata) {
   const answers = {};
   formResponse.getItemResponses().forEach(function (itemResponse) {
-    const title = String(itemResponse.getItem().getTitle() || '').trim();
-    if (!title) return;
+    const item = itemResponse.getItem();
+    const title = String(item.getTitle() || '').trim();
+    if (!title || title === FORM_MAKER_QR_TITLE || (item.getType && String(item.getType()) === 'FILE_UPLOAD')) return;
     const value = itemResponse.getResponse();
     answers[title] = Array.isArray(value) ? value.join(', ') : String(value == null ? '' : value).trim();
   });
@@ -1761,15 +1943,23 @@ function normalizeManagedFormResponse_(formResponse, metadata) {
   const sourceResponseId = String(formResponse.getId() || Utilities.getUuid());
   const organizerId = managedOrganizerIdentity_(formResponse, metadata, answers);
   const submittedAt = formResponse.getTimestamp() ? formResponse.getTimestamp().getTime() : Date.now();
+  const typed = Object.prototype.hasOwnProperty.call(answers, FORM_MAKER_TYPED_DRIVER);
+  const canDrive = normalizeManagedDriver_(answers[typed ? FORM_MAKER_TYPED_DRIVER : '車出しはできますか？']);
+  const totalSeats = answers[FORM_MAKER_TYPED_SEATS] || '';
+  const capacity = typed
+    ? (canDrive && new RegExp(FORM_MAKER_TOTAL_SEATS_PATTERN).test(totalSeats) ? Number(totalSeats) - 1 : 0)
+    : parseInt(answers['運転者を除いて何人乗せられますか？'], 10) || 0;
   const applicant = {
     id: responseParticipantKey_(organizerId || sourceResponseId),
-    name: cleanText_(answers['氏名'], 120),
+    name: cleanText_(answers[FORM_MAKER_TYPED_NAME] || answers['氏名'], 120),
     grade: parseManagedGrade_(answers['学年']),
-    canDrive: normalizeManagedDriver_(answers['車出しはできますか？']),
-    capacity: Math.max(0, Math.min(20, parseInt(answers['運転者を除いて何人乗せられますか？'], 10) || 0)),
+    canDrive: canDrive,
+    capacity: Math.max(0, Math.min(20, capacity)),
     updatedAt: submittedAt
   };
   if (organizerId) applicant.isOrganizer = true;
+  const lineDisplayName = typed && cleanText_(answers['LINEの表示名'], 120);
+  if (lineDisplayName) applicant.lineDisplayName = lineDisplayName;
   return applicant;
 }
 
@@ -2205,7 +2395,9 @@ function formMakerValidateQueuedJob_(uid, jobId, job, now) {
 function formMakerValidateInput_(input, protocolVersion) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const keys = Object.keys(input);
-  if (keys.some(function (key) { return ['planName', 'editorEmail', 'eventDate', 'deadline', 'description', 'handoffTokenHash', 'targetRoomId', 'targetRoomCapabilityHash', 'organizer'].indexOf(key) < 0; })) return false;
+  if (keys.some(function (key) { return ['planName', 'editorEmail', 'eventDate', 'deadline', 'description', 'handoffTokenHash', 'targetRoomId', 'targetRoomCapabilityHash', 'organizer', 'eventType'].indexOf(key) < 0; })) return false;
+  if (keys.includes('eventType') && (!['hike', 'ski', 'outing'].includes(input.eventType) ||
+      !String(input.deadline || '').trim() || input.organizer != null)) return false;
   if (input.organizer != null && !formMakerValidateOrganizer_(input.organizer)) return false;
   if (input.handoffTokenHash != null && !/^[a-f0-9]{64}$/.test(String(input.handoffTokenHash))) return false;
   const hasTargetRoom = Boolean(input.targetRoomId || input.targetRoomCapabilityHash);
@@ -2233,6 +2425,7 @@ function formMakerCanonicalInputJson_(input) {
   if (input.targetRoomId != null) canonical.targetRoomId = String(input.targetRoomId);
   if (input.handoffTokenHash != null) canonical.handoffTokenHash = String(input.handoffTokenHash);
   if (input.targetRoomCapabilityHash != null) canonical.targetRoomCapabilityHash = String(input.targetRoomCapabilityHash);
+  if (input.eventType != null) canonical.eventType = input.eventType;
   return JSON.stringify(canonical);
 }
 
@@ -2345,7 +2538,9 @@ function formMakerRecoverUnknownJob_(uid, jobId) {
   if (!job || job.state !== 'unknown') return { ok: false, state: 'not_unknown' };
   const journal = formMakerReadCreationJournal_(uid, jobId);
   const form = formMakerRecoverFormFromJournal_({ uid: uid, jobId: jobId }, journal || {});
-  if (!form) return { ok: false, state: 'manual_review_required', created: false };
+  if (!form || (job.input && job.input.eventType && (!journal.stepResults || journal.stepResults.form !== 'completed'))) {
+    return { ok: false, state: 'manual_review_required', created: false };
+  }
 
   const partial = formMakerPartialResult_({ uid: uid, jobId: jobId, input: job.input }, journal || {}, form, 'recovered_existing_form');
   const updated = formMakerTransitionJobState_(uid, jobId, 'unknown', 'partial', {
