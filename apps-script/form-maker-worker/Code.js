@@ -217,11 +217,11 @@ function formMakerProcessJob_(job) {
       formMakerFinishJob_(job, 'unknown', 'resource_creation_outcome_unknown');
       return { state: 'unknown', errorCode: 'resource_creation_outcome_unknown' };
     }
-    const configured = !job.input.eventType || journal.stepResults && journal.stepResults.form === 'completed';
-    if ((!form || !configured) && Number(job.protocolVersion) === 2 && journal.stage !== 'unknown') {
+    const canReturnPartial = form && formMakerCanReturnPartial_(job, journal, form);
+    if (!canReturnPartial && Number(job.protocolVersion) === 2 && journal.stage !== 'unknown') {
       try { formMakerCompleteProjectRoomLink_(job, 'failed'); } catch (_) { /* Keep the original safe failure; an uncertain reservation stays locked. */ }
     }
-    if (form && configured) {
+    if (canReturnPartial) {
       // Reconcile a possibly accepted organizer response before caching a terminal partial.
       // EnsureOrganizer refuses to submit again once this journal is marked submitting.
       if (job.input.organizer && ['submitting', 'submitted'].indexOf(journal.organizerStage) >= 0) {
@@ -278,11 +278,11 @@ function formMakerRunCreationSteps_(job, existingJournal) {
   }
 
   if (!journal.stepResults || journal.stepResults.form !== 'completed') {
-    const upload = qrTemplate ? configureTypedApplicationForm_(form, input, qrTemplate.upload) : null;
+    const typedSetup = qrTemplate ? configureTypedApplicationForm_(form, input, qrTemplate.upload) : null;
     if (!qrTemplate) configureApplicationForm_(form, input);
     journal = formMakerWriteCreationJournal_(job.uid, job.jobId, {
       stage: 'form_configured',
-      ...(upload ? { qrUploadFolderId: upload.folderId } : {}),
+      ...(typedSetup || {}),
       stepResults: Object.assign({}, journal.stepResults || {}, { form: 'completed' }),
     });
   }
@@ -324,6 +324,7 @@ function formMakerRunCreationSteps_(job, existingJournal) {
     projectLinkCapabilityHash: Number(job.protocolVersion) === 2 ? String(input.targetRoomCapabilityHash || '') : '',
     existingProjectRoom: Number(job.protocolVersion) === 2,
     spreadsheetId: journal.spreadsheetId || '',
+    typedItemTitles: journal.typedItemTitles,
     checkpoint: function (checkpoint) { formMakerWriteCreationJournal_(job.uid, job.jobId, checkpoint); },
     prepareOrganizer: input.organizer ? function () { return formMakerEnsureOrganizerResponse_(job, form); } : null,
   });
@@ -380,7 +381,12 @@ function formMakerRecoverFormFromJournal_(job, journal) {
   return form;
 }
 
+function formMakerCanReturnPartial_(job, journal, form) {
+  return !job.input || !job.input.eventType || Boolean(journal.stepResults && journal.stepResults.form === 'completed' && form.isPublished());
+}
+
 function formMakerPartialResult_(job, journal, form, errorCode) {
+  if (!formMakerCanReturnPartial_(job, journal, form)) return null;
   const projectId = journal.projectId || '';
   const projectUrl = projectId ? buildManagedProjectUrl_(projectId) : '';
   const stepResults = Object.assign({}, journal.stepResults || {}, { form: 'completed', sync: 'unknown' });
@@ -610,6 +616,7 @@ const FORM_MAKER_EVENT_LABELS = Object.freeze({ hike: '登山', ski: 'スキー'
 const FORM_MAKER_QR_TITLE = 'LINEのQRコード';
 const FORM_MAKER_QR_HELP = '山歩会のLINEグループに参加していない方は、ご自身のLINEのQRコードのスクリーンショットを添付してください。';
 const FORM_MAKER_TYPED_NAME = '氏名（フルネーム）';
+const FORM_MAKER_LINE_NAME = 'LINEの表示名';
 const FORM_MAKER_TYPED_DRIVER = '車出しは可能ですか？';
 const FORM_MAKER_TYPED_SEATS = '乗車可能人数（運転手を含む）';
 const FORM_MAKER_TOTAL_SEATS_PATTERN = '^[1-9][0-9]*$';
@@ -617,8 +624,10 @@ const FORM_MAKER_QR_CLAIM_PREFIX = 'SANPO_FORM_MAKER_QR_FOLDER_CLAIM_';
 
 function formMakerTypedTitle_(data) {
   const name = cleanText_(data.planName, 100);
-  const suffix = FORM_MAKER_EVENT_LABELS[data.eventType] + '企画';
-  return '【山歩会】' + (name.endsWith(suffix) ? name : name + suffix) + ' 応募フォーム';
+  const labels = data.eventType === 'ski' ? ['スキー・スノーボード', 'スキー'] : [FORM_MAKER_EVENT_LABELS[data.eventType]];
+  const hasType = labels.some(function (label) { return name.endsWith(label); });
+  const hasTypedSuffix = labels.some(function (label) { return name.endsWith(label + '企画'); });
+  return '【山歩会】' + (hasTypedSuffix ? name : name + (hasType ? '' : labels[labels.length - 1]) + '企画') + ' 応募フォーム';
 }
 
 function formMakerReadQrTemplate_() {
@@ -730,15 +739,15 @@ function configureTypedApplicationForm_(form, data, templateUpload) {
   form.setConfirmationMessage('回答ありがとうございました！\n企画担当者からの連絡をお待ちください。');
   form.setShuffleQuestions(false);
   form.setPublishingSummary(false);
-  form.addTextItem().setTitle(FORM_MAKER_TYPED_NAME).setRequired(true);
-  form.addMultipleChoiceItem().setTitle('学年').setChoiceValues(['1年', '2年', '3年', '4年', '大学院生', 'その他']).setRequired(true);
+  const name = form.addTextItem().setTitle(FORM_MAKER_TYPED_NAME).setRequired(true);
+  const grade = form.addMultipleChoiceItem().setTitle('学年').setChoiceValues(['1年', '2年', '3年', '4年', '大学院生', 'その他']).setRequired(true);
   form.addMultipleChoiceItem().setTitle('所属キャンパス').setChoiceValues(['松本', '長野（工学）', '長野（教育）', '上田', '伊那']).setRequired(true);
-  form.addTextItem().setTitle('LINEの表示名').setHelpText('企画のLINEグループへの招待に使用します。').setRequired(true);
+  const lineName = form.addTextItem().setTitle(FORM_MAKER_LINE_NAME).setHelpText('企画のLINEグループへの招待に使用します。').setRequired(true);
   qr.setHelpText(FORM_MAKER_QR_HELP);
   form.moveItem(qr, 4);
   const driver = form.addMultipleChoiceItem().setTitle(FORM_MAKER_TYPED_DRIVER).setRequired(true);
   const carPage = form.addPageBreakItem().setTitle('車出しについて');
-  form.addTextItem().setTitle(FORM_MAKER_TYPED_SEATS).setRequired(true)
+  const seats = form.addTextItem().setTitle(FORM_MAKER_TYPED_SEATS).setRequired(true)
     .setValidation(FormApp.createTextValidation().requireTextMatchesPattern(FORM_MAKER_TOTAL_SEATS_PATTERN)
       .setHelpText('運転手を含む人数を半角の正の整数で入力してください。').build());
   const eventPage = form.addPageBreakItem().setTitle('参加について');
@@ -759,7 +768,11 @@ function configureTypedApplicationForm_(form, data, templateUpload) {
   form.addParagraphTextItem().setTitle('その他・備考').setHelpText('企画者に伝えておきたいことがあれば記入してください。');
   if (form.supportsAdvancedResponderPermissions() && !form.isPublished()) form.setPublished(true);
   form.setAcceptingResponses(true);
-  return upload;
+  const typedItemTitles = {};
+  [name, grade, lineName, driver, seats, qr].forEach(function (item) {
+    typedItemTitles[String(item.getId())] = item.getTitle();
+  });
+  return { qrUploadFolderId: upload.folderId, typedItemTitles: typedItemTitles };
 }
 
 function configureApplicationForm_(form, data) {
@@ -942,14 +955,7 @@ function formMakerSelectHandoffResponses_(formResponses, responseKeyCsv, metadat
     const timestamp = response.getTimestamp ? response.getTimestamp() : null;
     const submittedAt = timestamp ? timestamp.getTime() : 0;
     if (selectedTimes[key] != null && submittedAt < selectedTimes[key]) return;
-    const answers = Object.create(null);
-    response.getItemResponses().forEach(function (itemResponse) {
-      const item = itemResponse.getItem && itemResponse.getItem();
-      const title = String(item && item.getTitle && item.getTitle() || '').trim();
-      if (!title || title === FORM_MAKER_QR_TITLE) return;
-      const value = itemResponse.getResponse();
-      answers[title] = Array.isArray(value) ? value.join(', ') : String(value == null ? '' : value).trim();
-    });
+    const answers = formMakerReadResponseAnswers_(response, metadata);
     const name = String(answers[FORM_MAKER_TYPED_NAME] || answers['氏名'] || answers['名前'] || '').trim().slice(0, 120);
     const studentIdTitle = Object.keys(answers).find(function (title) { return /^(学籍番号|学生番号|学籍ID|student\s*id)$/i.test(title); });
     selected[key] = { studentId: String(studentIdTitle ? answers[studentIdTitle] : '').trim().slice(0, 80), name: name };
@@ -1388,7 +1394,8 @@ function setupManagedFormResponseSync_(form, data, jobContext) {
     handoffTokenHash: jobContext && jobContext.handoffTokenHash || '',
     syncOwner: jobContext && jobContext.workerIdToken ? 'worker-v1' : 'legacy-v2',
     organizerResponseId: organizerMetadata && organizerMetadata.organizerResponseId || '',
-    organizerStudentHash: organizerMetadata && organizerMetadata.organizerStudentHash || ''
+    organizerStudentHash: organizerMetadata && organizerMetadata.organizerStudentHash || '',
+    typedItemTitles: jobContext.typedItemTitles,
   });
   if (!registration) throw new Error('同期設定が混み合っています。作成済みフォームは残っています。');
 
@@ -1494,6 +1501,7 @@ function registerManagedFormImport_(metadata) {
     lastErrorAtMs: 0,
     nextAttemptAtMs: 0
   };
+  if (metadata.typedItemTitles) entry.typedItemTitles = metadata.typedItemTitles;
   let index = readJsonArrayProperty_(FORM_IMPORT_INDEX_KEY);
   if (index.indexOf(formId) === -1 && index.length >= FORM_IMPORT_HISTORY_LIMIT) {
     entry.status = 'capacity';
@@ -1930,20 +1938,32 @@ function formMakerProjectRoomMeta_(room) {
  * Student number, legacy LINE names, QR uploads and free text stay in Google.
  */
 
-function normalizeManagedFormResponse_(formResponse, metadata) {
-  const answers = {};
+function formMakerReadResponseAnswers_(formResponse, metadata) {
+  const answers = Object.create(null);
+  const titlesById = metadata && metadata.typedItemTitles || {};
+  const stableTitles = Object.values(titlesById);
   formResponse.getItemResponses().forEach(function (itemResponse) {
-    const item = itemResponse.getItem();
-    const title = String(item.getTitle() || '').trim();
+    const item = itemResponse.getItem && itemResponse.getItem();
+    if (!item) return;
+    const stableTitle = item.getId && titlesById[String(item.getId())];
+    const actualTitle = String(item.getTitle() || '').trim();
+    const title = stableTitle || actualTitle;
+    if (!stableTitle && stableTitles.includes(title)) return;
     if (!title || title === FORM_MAKER_QR_TITLE || (item.getType && String(item.getType()) === 'FILE_UPLOAD')) return;
     const value = itemResponse.getResponse();
     answers[title] = Array.isArray(value) ? value.join(', ') : String(value == null ? '' : value).trim();
   });
+  return answers;
+}
 
+function normalizeManagedFormResponse_(formResponse, metadata) {
+  const answers = formMakerReadResponseAnswers_(formResponse, metadata);
   const sourceResponseId = String(formResponse.getId() || Utilities.getUuid());
   const organizerId = managedOrganizerIdentity_(formResponse, metadata, answers);
   const submittedAt = formResponse.getTimestamp() ? formResponse.getTimestamp().getTime() : Date.now();
-  const typed = Object.prototype.hasOwnProperty.call(answers, FORM_MAKER_TYPED_DRIVER);
+  const typed = Boolean(metadata && metadata.typedItemTitles) ||
+    Object.prototype.hasOwnProperty.call(answers, FORM_MAKER_TYPED_NAME) ||
+    Object.prototype.hasOwnProperty.call(answers, FORM_MAKER_TYPED_DRIVER);
   const canDrive = normalizeManagedDriver_(answers[typed ? FORM_MAKER_TYPED_DRIVER : '車出しはできますか？']);
   const totalSeats = answers[FORM_MAKER_TYPED_SEATS] || '';
   const capacity = typed
@@ -1951,14 +1971,14 @@ function normalizeManagedFormResponse_(formResponse, metadata) {
     : parseInt(answers['運転者を除いて何人乗せられますか？'], 10) || 0;
   const applicant = {
     id: responseParticipantKey_(organizerId || sourceResponseId),
-    name: cleanText_(answers[FORM_MAKER_TYPED_NAME] || answers['氏名'], 120),
+    name: cleanText_(answers[typed ? FORM_MAKER_TYPED_NAME : '氏名'], 120),
     grade: parseManagedGrade_(answers['学年']),
     canDrive: canDrive,
     capacity: Math.max(0, Math.min(20, capacity)),
     updatedAt: submittedAt
   };
   if (organizerId) applicant.isOrganizer = true;
-  const lineDisplayName = typed && cleanText_(answers['LINEの表示名'], 120);
+  const lineDisplayName = typed && cleanText_(answers[FORM_MAKER_LINE_NAME], 120);
   if (lineDisplayName) applicant.lineDisplayName = lineDisplayName;
   return applicant;
 }
@@ -2538,11 +2558,8 @@ function formMakerRecoverUnknownJob_(uid, jobId) {
   if (!job || job.state !== 'unknown') return { ok: false, state: 'not_unknown' };
   const journal = formMakerReadCreationJournal_(uid, jobId);
   const form = formMakerRecoverFormFromJournal_({ uid: uid, jobId: jobId }, journal || {});
-  if (!form || (job.input && job.input.eventType && (!journal.stepResults || journal.stepResults.form !== 'completed'))) {
-    return { ok: false, state: 'manual_review_required', created: false };
-  }
-
-  const partial = formMakerPartialResult_({ uid: uid, jobId: jobId, input: job.input }, journal || {}, form, 'recovered_existing_form');
+  const partial = form && formMakerPartialResult_({ uid: uid, jobId: jobId, input: job.input }, journal || {}, form, 'recovered_existing_form');
+  if (!partial) return { ok: false, state: 'manual_review_required', created: false };
   const updated = formMakerTransitionJobState_(uid, jobId, 'unknown', 'partial', {
     finishedAt: Date.now(), errorCode: 'recovered_existing_form', result: partial,
   }, token);

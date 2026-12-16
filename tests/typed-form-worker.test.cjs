@@ -12,7 +12,9 @@ const createWorker = (globals = {}) => {
 };
 
 function typedFormFixture() {
+  let nextId = 0;
   const item = (type) => ({
+    getId: (() => { const id = ++nextId; return () => id; })(),
     getType: () => type,
     getTitle() { return this.title; },
     createChoice: (value, page) => ({ value, page }),
@@ -110,6 +112,93 @@ test('refuses to publish a copy pointing at the template upload folder', () => {
   assert.equal(items.length, 1);
 });
 
+test('preserves a project name already ending in the ski and snowboard label', () => {
+  const worker = createWorker();
+  assert.equal(worker.formMakerTypedTitle_({ eventType: 'ski', planName: '白馬スキー・スノーボード企画' }),
+    '【山歩会】白馬スキー・スノーボード企画 応募フォーム');
+  assert.equal(worker.formMakerTypedTitle_({ eventType: 'hike', planName: '富士登山' }),
+    '【山歩会】富士登山企画 応募フォーム');
+});
+
+test('partial recovery withholds URLs for incomplete or unpublished typed forms', () => {
+  const worker = createWorker();
+  const job = { input: { eventType: 'hike', planName: '架空' } };
+  let published = false;
+  let urlReads = 0;
+  const form = {
+    getId: () => 'form-id',
+    getEditUrl: () => 'editor-url',
+    isPublished: () => published,
+    getPublishedUrl: () => { urlReads++; return 'respondent-url'; },
+  };
+  const complete = { stepResults: { form: 'completed' } };
+  assert.equal(worker.formMakerPartialResult_(job, complete, form), null);
+  published = true;
+  assert.equal(worker.formMakerPartialResult_(job, { stepResults: { form: 'unknown' } }, form), null);
+  assert.equal(urlReads, 0);
+  assert.equal(worker.formMakerPartialResult_(job, complete, form).formUrl, 'respondent-url');
+  published = false;
+  assert.equal(worker.formMakerPartialResult_({ input: { planName: 'legacy' } }, {}, form).formUrl, 'respondent-url');
+});
+
+test('resuming a configured job reuses the form and stable question IDs without allocating stock', () => {
+  const { form, items, worker } = typedFormFixture();
+  const data = { eventType: 'hike', planName: '架空', deadline: '2026-12-30T21:00' };
+  const configuration = worker.configureTypedApplicationForm_(form, data, { folderId: 'template-folder' });
+  const itemCount = items.length;
+  const projectId = 'project';
+  const journal = { ...configuration, formId: 'copy', projectId, stepResults: { form: 'completed', sharing: 'completed' } };
+  form.getPublishedUrl = () => 'respondent-url';
+  form.getEditUrl = () => 'editor-url';
+  worker.formMakerRecoverFormFromJournal_ = () => form;
+  worker.formMakerReadQrTemplate_ = () => assert.fail('configured form does not require template access');
+  worker.formMakerClaimQrStarter_ = () => assert.fail('configured form already owns a starter');
+  worker.formMakerWriteCreationJournal_ = () => journal;
+  worker.setupManagedFormResponseSync_ = (_form, _input, context) => {
+    assert.equal(context.typedItemTitles, configuration.typedItemTitles);
+    return { spreadsheetId: 'sheet', projectId, syncEnabled: true };
+  };
+  const result = worker.formMakerRunCreationSteps_({ input: data, protocolVersion: 1 }, journal);
+  assert.equal(result.formId, 'copy');
+  assert.equal(items.length, itemCount);
+});
+
+test('stock exhaustion releases the existing-project link for another request on the same room', () => {
+  const worker = createWorker();
+  const now = Date.now();
+  const reservation = (jobId, tokenHash) => ({ schemaVersion: 1, jobId, tokenHash, state: 'pending', requestedAt: now, expiresAt: now + 60_000 });
+  const linkPath = 'projectFormLinksV1/room-123';
+  const jobId = 'a'.repeat(32);
+  const tokenHash = 'b'.repeat(64);
+  let link = reservation(jobId, tokenHash);
+  worker.formMakerWorkerRequest_ = (method, path, request) => {
+    if (path === 'rooms/room-123') return { value: { schemaVersion: 6, allocations: {} }, etag: 'room' };
+    assert.equal(path, linkPath);
+    if (method === 'get') return { value: link, etag: 'link' };
+    assert.equal(request.headers['if-match'], 'link');
+    assert.ok((link.state === 'pending' && request.body.state === 'processing') ||
+      (link.state === 'processing' && request.body.state === 'failed'));
+    link = request.body;
+    return {};
+  };
+  worker.formMakerReadCreationJournal_ = () => null;
+  worker.formMakerReadQrTemplate_ = () => ({ id: 'base' });
+  worker.formMakerClaimQrStarter_ = () => { throw new Error('qr_template_stock_empty'); };
+  worker.formMakerWriteCreationJournal_ = () => assert.equal(link.state, 'failed');
+  worker.formMakerFinishJob_ = (_job, state, code, result) => {
+    assert.equal(state, 'failed');
+    assert.equal(code, 'qr_template_stock_empty');
+    assert.equal(result, undefined);
+  };
+  const job = { uid: 'user', jobId, protocolVersion: 2, input: { eventType: 'hike', targetRoomId: 'room-123', targetRoomCapabilityHash: tokenHash } };
+  assert.equal(worker.formMakerProcessJob_(job).state, 'failed');
+  const newJobId = 'c'.repeat(32);
+  const newToken = 'd'.repeat(64);
+  link = reservation(newJobId, newToken);
+  assert.equal(worker.formMakerClaimProjectRoomLink_({ ...job, jobId: newJobId, input: { ...job.input, targetRoomCapabilityHash: newToken } }).roomId, 'room-123');
+  assert.equal(link.state, 'processing');
+});
+
 test('QR schema rejects required attachments, non-image attachments, and additional questions', () => {
   const question = { fileUploadQuestion: { types: ['IMAGE'], folderId: 'private-folder' } };
   const item = { title: 'LINEのQRコード', questionItem: { question } };
@@ -192,4 +281,35 @@ test('capacity uses passengers and QR payload is never read during response norm
   assert.equal(normalize('不可', '5').capacity, 0);
   assert.equal(normalize('可能', '5').name, '応募者');
   assert.equal(normalize('可能', '5').lineDisplayName, 'LINE応募者');
+});
+
+test('renamed and reordered questions retain applicant and handoff meaning through stable item IDs', () => {
+  const { form, items, worker } = typedFormFixture();
+  worker.responseParticipantKey_ = (id) => id;
+  const metadata = worker.configureTypedApplicationForm_(form, { eventType: 'outing', planName: '架空', deadline: '2026-12-30T21:00' },
+    { folderId: 'template-folder' });
+  const values = {
+    '氏名（フルネーム）': '応募者',
+    '学年': '3年',
+    'LINEの表示名': 'LINE応募者',
+    'LINEのQRコード': 'private',
+    '車出しは可能ですか？': '可能',
+    '乗車可能人数（運転手を含む）': '5',
+  };
+  const responses = items.filter((item) => Object.hasOwn(values, item.title)).reverse().map((item, index) => {
+    const value = values[item.title];
+    item.setTitle('変更された質問' + index);
+    return {
+      getItem: () => item,
+      getResponse() { assert.notEqual(value, 'private'); return value; },
+    };
+  });
+  const response = { getId: () => 'response', getTimestamp: () => new Date(1), getItemResponses: () => responses };
+  const applicant = worker.normalizeManagedFormResponse_(response, metadata);
+  assert.equal(applicant.name, '応募者');
+  assert.equal(applicant.grade, 3);
+  assert.equal(applicant.lineDisplayName, 'LINE応募者');
+  assert.equal(applicant.capacity, 4);
+  worker.formMakerParseHandoffResponseKeys_ = () => ['response'];
+  assert.equal(worker.formMakerSelectHandoffResponses_([response], 'response', metadata)[0].name, '応募者');
 });
