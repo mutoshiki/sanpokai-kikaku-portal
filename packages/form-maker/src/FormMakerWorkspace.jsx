@@ -16,7 +16,7 @@ import {
 import { Copy, Launch, Renew } from '@carbon/icons-react';
 import { FORM_MAKER_FIREBASE_CONFIG } from './firebase-public-config.js';
 import { canonicalInput, createFormMakerSession } from './form-maker-session.js';
-import { createInitialFormMakerInput, EVENT_TYPE_LABELS, getApplicationDateOrderError, INITIAL_FORM_MAKER_INPUT, isFormMakerEventType } from './form-maker-input.js';
+import { applyProjectTemplate, createInitialFormMakerInput, EVENT_TYPE_LABELS, getApplicationDateOrderError, INITIAL_FORM_MAKER_INPUT, isFormMakerEventType } from './form-maker-input.js';
 import { mergeFormMakerJobs, projectUrlWithHandoffCapability, readCachedFormMakerHistory, writeCachedFormMakerHistory } from './form-maker-history.js';
 import { createProjectJobStorage, migrateLegacyPendingJob } from './project-job-storage.js';
 import { resolveProjectFormLinks } from './form-maker-project-links.js';
@@ -52,7 +52,13 @@ function jobMessage(job) {
     case 'partial': return unfinishedSteps(job).length
       ? 'フォームはできましたが、設定が一部残っています。下の項目と作成履歴を確認してください。'
       : 'フォームはできましたが、設定が一部残っています。作成履歴を確認してください。';
-    case 'failed': return '作成履歴を確認してください。フォームが見つかった場合は、重複して作らないようご注意ください。';
+    case 'failed':
+      switch (job.errorCode) {
+        case 'qr_template_missing': return 'LINEのQRコードを受け付けるためのフォームが未設定です。フォーム作成サービスの管理者に連絡してください。';
+        case 'qr_template_unavailable': return 'LINEのQRコードを受け付けるためのフォームにアクセスできません。フォーム作成サービスの管理者に連絡してください。';
+        case 'qr_template_invalid': return 'LINEのQRコードを受け付けるためのフォームの設定を確認できません。フォーム作成サービスの管理者に連絡してください。';
+        default: return '作成履歴を確認してください。フォームが見つかった場合は、重複して作らないようご注意ください。';
+      }
     case 'unknown': return '同じ依頼の状態を確認してください。依頼が見つからない場合は、同じ依頼を再開できます。';
     default: return '';
   }
@@ -154,16 +160,7 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
 
   useEffect(() => {
     if (!isFormMakerEventType(project?.eventType) || project?.jobId) return;
-    setInput(current => {
-      const next = {
-        ...current,
-        eventType: project.eventType,
-        eventDate: String(project.eventDate || ''),
-        deadline: String(project.deadline ?? current.deadline),
-      };
-      delete next.organizer;
-      return next;
-    });
+    setInput(current => applyProjectTemplate(current, project));
     setOptionalDetailsOpen(true);
   }, [project?.eventType, project?.eventDate, project?.deadline, project?.jobId]);
 

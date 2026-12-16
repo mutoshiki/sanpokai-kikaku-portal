@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createInitialFormMakerInput } from '../src/form-maker-input.js';
+import { applyProjectTemplate, createInitialFormMakerInput } from '../src/form-maker-input.js';
 import { canonicalInput } from '../src/form-maker-session.js';
+import { createProjectJobStorage } from '../src/project-job-storage.js';
 
 test('initializes the template from the project and preserves the reserved request on retry', () => {
   const project = { projectName: '雪山', eventDate: '2026-12-28', deadline: '2026-12-22', eventType: 'ski' };
-  const input = createInitialFormMakerInput({ project, savedInput: { deadline: '2026-12-21', organizer: {} } });
+  const input = createInitialFormMakerInput({ project, savedInput: { organizer: {} } });
   assert.equal(input.planName, '雪山');
   assert.equal(input.eventDate, '2026-12-28');
   assert.equal(input.deadline, '2026-12-22');
@@ -14,6 +15,26 @@ test('initializes the template from the project and preserves the reserved reque
   const reservedProject = { ...project, jobId: 'a'.repeat(32), projectName: '新しい企画名', eventType: 'hike' };
   assert.deepEqual(createInitialFormMakerInput({ project: reservedProject, savedInput: input }), input);
   assert.equal('eventType' in createInitialFormMakerInput({ project: reservedProject, savedInput: { planName: '旧企画' } }), false);
+});
+
+test('retains edited dates after draft reload and fills only missing dates from room metadata', () => {
+  const items = new Map();
+  const draft = createProjectJobStorage({
+    roomId: 'ROOM1234',
+    storage: { getItem: key => items.get(key), setItem: (key, value) => items.set(key, value) },
+  });
+  const project = { projectName: '雪山', eventDate: '2026-12-28', deadline: '', eventType: 'ski' };
+  const beforeEdit = createInitialFormMakerInput({ project });
+  const edited = { ...beforeEdit, eventDate: '2026-12-27', deadline: '2026-12-23' };
+  draft.writeInput(edited);
+  const restored = createInitialFormMakerInput({ project, savedInput: draft.readInput() });
+  assert.deepEqual(restored, edited);
+
+  const loadedProject = { ...project, eventDate: '2026-12-30', deadline: '2026-12-24' };
+  assert.deepEqual(applyProjectTemplate(restored, loadedProject), edited);
+  assert.deepEqual(createInitialFormMakerInput({ project: loadedProject, savedInput: draft.readInput() }), edited);
+  assert.equal(applyProjectTemplate(beforeEdit, loadedProject).deadline, loadedProject.deadline);
+  assert.equal(applyProjectTemplate({ ...beforeEdit, eventDate: '' }, loadedProject).eventDate, loadedProject.eventDate);
 });
 
 test('validates template inputs and preserves legacy canonical inputs', () => {

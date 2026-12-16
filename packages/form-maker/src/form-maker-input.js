@@ -20,6 +20,17 @@ export function isFormMakerEventType(value) {
   return typeof value === 'string' && Object.hasOwn(EVENT_TYPE_LABELS, value);
 }
 
+export function applyProjectTemplate(input, project) {
+  const next = {
+    ...input,
+    eventType: project.eventType,
+    eventDate: input.eventDate || String(project.eventDate || ''),
+    deadline: input.deadline || String(project.deadline || ''),
+  };
+  delete next.organizer;
+  return next;
+}
+
 export function getApplicationDateOrderError({ eventDate = '', deadline = '' } = {}) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || !/^\d{4}-\d{2}-\d{2}$/.test(deadline)) return '';
   return deadline > eventDate ? '応募締切日は実施日以前の日付にしてください。' : '';
@@ -39,15 +50,16 @@ export function createInitialFormMakerInput({ project = null, savedInput = null 
     ...editableValues(project?.sampleInput),
     ...editableValues(savedInput),
     ...(savedInput?.organizer ? { organizer: organizerDraft(savedInput.organizer) } : {}),
-    ...(project && !(restoringRequest && isFormMakerEventType(eventType)) ? {
-      planName: String(project.projectName || ''),
-      eventDate: String(project.eventDate || ''),
-    } : {}),
+    ...(project && !(restoringRequest && isFormMakerEventType(eventType))
+      ? { planName: String(project.projectName || '') }
+      : {}),
   };
-  if (project?.deadline !== undefined && !restoringRequest) input.deadline = String(project.deadline || '');
   if (isFormMakerEventType(eventType)) {
+    if (!restoringRequest) return applyProjectTemplate(input, project);
     input.eventType = eventType;
     delete input.organizer;
+  } else if (project) {
+    input.eventDate = String(project.eventDate || '');
   }
   return input;
 }
