@@ -54,6 +54,7 @@ function jobMessage(job) {
       : 'フォームはできましたが、設定が一部残っています。作成履歴を確認してください。';
     case 'failed':
       switch (job.errorCode) {
+        case 'qr_template_stock_empty': return 'この企画タイプで使えるフォームのひな形がありません。フォーム作成サービスの管理者に補充を依頼してください。';
         case 'qr_template_missing': return 'LINEのQRコードを受け付けるためのフォームが未設定です。フォーム作成サービスの管理者に連絡してください。';
         case 'qr_template_unavailable': return 'LINEのQRコードを受け付けるためのフォームにアクセスできません。フォーム作成サービスの管理者に連絡してください。';
         case 'qr_template_invalid': return 'LINEのQRコードを受け付けるためのフォームの設定を確認できません。フォーム作成サービスの管理者に連絡してください。';
