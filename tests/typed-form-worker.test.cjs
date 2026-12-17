@@ -25,7 +25,7 @@ function typedFormFixture() {
     setRequired(required) { this.required = required; return this; },
     setValidation(pattern) { this.pattern = pattern; return this; },
   });
-  const items = [item('FILE_UPLOAD').setTitle('LINEのQRコード')];
+  const items = [];
   const add = (type) => () => {
     const next = item(type);
     items.push(next);
@@ -34,10 +34,7 @@ function typedFormFixture() {
   const form = {
     getId: () => 'copy',
     getItems: () => items.slice(),
-    moveItem(qr, index) {
-      items.splice(items.indexOf(qr), 1);
-      items.splice(index, 0, qr);
-    },
+    deleteItem(item) { items.splice(items.indexOf(item), 1); },
     addTextItem: add('TEXT'),
     addMultipleChoiceItem: add('MULTIPLE_CHOICE'),
     addPageBreakItem: add('PAGE_BREAK'),
@@ -67,7 +64,6 @@ function typedFormFixture() {
     getFileById: () => ({ setName() {} }),
   };
   const worker = createWorker({ FormApp: forms, DriveApp: drive });
-  worker.formMakerReadQrUpload_ = () => ({ folderId: 'copy-folder' });
   return { form, items, worker };
 }
 
@@ -79,16 +75,17 @@ test('official form types build the ordered shared questions and branch past exc
   ]) {
     const { form, items, worker } = typedFormFixture();
     const titles = () => items.filter((item) => item.getType() !== 'PAGE_BREAK').map((item) => item.title);
-    worker.configureTypedApplicationForm_(form, { eventType, planName: '架空', deadline: '2026-12-30T21:00' }, { folderId: 'template-folder' });
+    worker.configureTypedApplicationForm_(form, { eventType, planName: '架空', deadline: '2026-12-30T21:00' });
     assert.equal(form.title, '【山歩会】架空' + label + '企画 応募フォーム');
     assert.match(form.description, /応募締切：2026年12月30日 21:00/);
     assert.equal(form.published, true);
     assert.equal(form.accepting, true);
     assert.deepEqual(titles(), [
-      '氏名（フルネーム）', '学年', '所属キャンパス', 'LINEの表示名', 'LINEのQRコード',
+      '氏名（フルネーム）', '学年', '所属キャンパス', 'LINEの表示名',
       '車出しは可能ですか？', '乗車可能人数（運転手を含む）', ...eventTitles, 'その他・備考',
     ]);
     const byTitle = (title) => items.find((item) => item.title === title);
+    assert.equal(byTitle('LINEの表示名').required, true);
     const branches = (title) => Array.from(byTitle(title).choices, ({ value, page }) => [value, page.title]);
     assert.deepEqual(branches('車出しは可能ですか？'), [['可能', '車出しについて'], ['不可', '参加について']]);
     const seats = byTitle('乗車可能人数（運転手を含む）');
@@ -104,12 +101,33 @@ test('official form types build the ordered shared questions and branch past exc
   }
 });
 
-test('refuses to publish a copy pointing at the template upload folder', () => {
+test('a typed job uses a fresh Google Form and syncs its stable question IDs', () => {
   const { form, items, worker } = typedFormFixture();
-  assert.throws(() => worker.configureTypedApplicationForm_(form, {}, { folderId: 'copy-folder' }), /qr_template_invalid/);
-  assert.equal(form.accepting, false);
-  assert.equal(form.published, undefined);
-  assert.equal(items.length, 1);
+  const input = { eventType: 'outing', planName: '架空', deadline: '2026-12-30T21:00', targetRoomId: 'project' };
+  worker.FormApp.create = (title) => { assert.match(title, /架空お出かけ企画/); return form; };
+  worker.formMakerRecoverFormFromJournal_ = () => null;
+  worker.formMakerReadCreationJournal_ = () => null;
+  let journal = {};
+  worker.formMakerWriteCreationJournal_ = (_uid, _jobId, changes) => (journal = { ...journal, ...changes });
+  form.getPublishedUrl = () => 'respondent-url';
+  form.getEditUrl = () => 'editor-url';
+  worker.grantEditorAccess_ = () => ({ granted: true, method: 'email' });
+  worker.setupManagedFormResponseSync_ = (_form, _input, context) => {
+    const lineName = items.find((item) => item.title === 'LINEの表示名');
+    assert.equal(context.typedItemTitles[lineName.getId()], lineName.title);
+    return { spreadsheetId: 'sheet', projectId: 'project', syncEnabled: true };
+  };
+  const result = worker.formMakerRunCreationSteps_({ input, protocolVersion: 1 }, {});
+  assert.equal(result.formId, 'copy');
+  assert.equal(result.stepResults.sync, 'completed');
+});
+
+test('an unfinished old starter is configured without an attachment', () => {
+  const { form, items, worker } = typedFormFixture();
+  items.push({ getType: () => 'FILE_UPLOAD', getTitle: () => 'LINEのQRコード' });
+  worker.configureTypedApplicationForm_(form, { eventType: 'hike', planName: '架空', deadline: '2026-12-30T21:00' });
+  assert.equal(items.some((item) => item.getType() === 'FILE_UPLOAD'), false);
+  assert.equal(form.accepting, true);
 });
 
 test('preserves a project name already ending in the ski and snowboard label', () => {
@@ -141,18 +159,16 @@ test('partial recovery withholds URLs for incomplete or unpublished typed forms'
   assert.equal(worker.formMakerPartialResult_({ input: { planName: 'legacy' } }, {}, form).formUrl, 'respondent-url');
 });
 
-test('resuming a configured job reuses the form and stable question IDs without allocating stock', () => {
+test('resuming a configured job reuses the form and stable question IDs', () => {
   const { form, items, worker } = typedFormFixture();
   const data = { eventType: 'hike', planName: '架空', deadline: '2026-12-30T21:00' };
-  const configuration = worker.configureTypedApplicationForm_(form, data, { folderId: 'template-folder' });
+  const configuration = worker.configureTypedApplicationForm_(form, data);
   const itemCount = items.length;
   const projectId = 'project';
   const journal = { ...configuration, formId: 'copy', projectId, stepResults: { form: 'completed', sharing: 'completed' } };
   form.getPublishedUrl = () => 'respondent-url';
   form.getEditUrl = () => 'editor-url';
   worker.formMakerRecoverFormFromJournal_ = () => form;
-  worker.formMakerReadQrTemplate_ = () => assert.fail('configured form does not require template access');
-  worker.formMakerClaimQrStarter_ = () => assert.fail('configured form already owns a starter');
   worker.formMakerWriteCreationJournal_ = () => journal;
   worker.setupManagedFormResponseSync_ = (_form, _input, context) => {
     assert.equal(context.typedItemTitles, configuration.typedItemTitles);
@@ -163,7 +179,7 @@ test('resuming a configured job reuses the form and stable question IDs without 
   assert.equal(items.length, itemCount);
 });
 
-test('stock exhaustion releases the existing-project link for another request on the same room', () => {
+test('a rejected form creation releases the existing-project link for another request on the same room', () => {
   const worker = createWorker();
   const now = Date.now();
   const reservation = (jobId, tokenHash) => ({ schemaVersion: 1, jobId, tokenHash, state: 'pending', requestedAt: now, expiresAt: now + 60_000 });
@@ -182,12 +198,14 @@ test('stock exhaustion releases the existing-project link for another request on
     return {};
   };
   worker.formMakerReadCreationJournal_ = () => null;
-  worker.formMakerReadQrTemplate_ = () => ({ id: 'base' });
-  worker.formMakerClaimQrStarter_ = () => { throw new Error('qr_template_stock_empty'); };
-  worker.formMakerWriteCreationJournal_ = () => assert.equal(link.state, 'failed');
+  worker.formMakerRecoverFormFromJournal_ = () => null;
+  worker.formMakerWriteCreationJournal_ = (_uid, _jobId, changes) => {
+    if (changes.stage === 'creating_form') throw new Error('quota');
+    assert.equal(link.state, 'failed');
+  };
   worker.formMakerFinishJob_ = (_job, state, code, result) => {
     assert.equal(state, 'failed');
-    assert.equal(code, 'qr_template_stock_empty');
+    assert.equal(code, 'quota');
     assert.equal(result, undefined);
   };
   const job = { uid: 'user', jobId, protocolVersion: 2, input: { eventType: 'hike', targetRoomId: 'room-123', targetRoomCapabilityHash: tokenHash } };
@@ -197,25 +215,6 @@ test('stock exhaustion releases the existing-project link for another request on
   link = reservation(newJobId, newToken);
   assert.equal(worker.formMakerClaimProjectRoomLink_({ ...job, jobId: newJobId, input: { ...job.input, targetRoomCapabilityHash: newToken } }).roomId, 'room-123');
   assert.equal(link.state, 'processing');
-});
-
-test('QR schema rejects required attachments, non-image attachments, and additional questions', () => {
-  const question = { fileUploadQuestion: { types: ['IMAGE'], folderId: 'private-folder' } };
-  const item = { title: 'LINEのQRコード', questionItem: { question } };
-  const schema = { items: [item] };
-  const worker = createWorker({
-    ScriptApp: { getOAuthToken: () => 'fake-token' },
-    UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify(schema) }) },
-  });
-  assert.equal(worker.formMakerReadQrUpload_('template').folderId, 'private-folder');
-  question.required = true;
-  assert.throws(() => worker.formMakerReadQrUpload_('template'), /qr_template_invalid/);
-  question.required = false;
-  question.fileUploadQuestion.types.push('PDF');
-  assert.throws(() => worker.formMakerReadQrUpload_('template'), /qr_template_invalid/);
-  question.fileUploadQuestion.types.pop();
-  schema.items.push(item);
-  assert.throws(() => worker.formMakerReadQrUpload_('template'), /qr_template_invalid/);
 });
 
 test('typed jobs require a deadline and hash the event type without changing the legacy hash input', () => {
@@ -229,29 +228,6 @@ test('typed jobs require a deadline and hash the event type without changing the
   assert.equal(worker.formMakerValidateInput_({ ...typed, organizer: {} }, 1), false);
   assert.equal(worker.formMakerValidateInput_({ ...typed, eventType: 'unknown' }, 1), false);
   assert.equal(worker.formMakerCanonicalInputJson_(typed), JSON.stringify(typed));
-});
-
-test('restored QR stock is claimed once across journal retries and different jobs', () => {
-  const state = { SANPO_FORM_MAKER_QR_STARTER_IDS: '["starter-a","starter-b","starter-c"]' };
-  const worker = createWorker({
-    PropertiesService: { getScriptProperties: () => ({
-      getProperties: () => ({ ...state }),
-      setProperty: (key, value) => { state[key] = value; },
-    }) },
-    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
-  });
-  worker.formMakerReadPrivateQrStarter_ = (id) => ({
-    form: { id },
-    upload: { folderId: id === 'starter-b' ? 'starter-a-folder' : id + '-folder' },
-  });
-  worker.formMakerAssertPrivateQrFolder_ = () => {};
-  const base = { id: 'base', upload: { folderId: 'base-folder' } };
-  assert.equal(worker.formMakerClaimQrStarter_({ uid: 'first', jobId: 'first-job' }, base).id, 'starter-a');
-  assert.equal(worker.formMakerClaimQrStarter_({ uid: 'first', jobId: 'first-job' }, base).id, 'starter-a');
-  assert.throws(() => worker.formMakerClaimQrStarter_({ uid: 'second', jobId: 'next-job' }, base), /qr_template_invalid/);
-  state.SANPO_FORM_MAKER_QR_STARTER_IDS = '["starter-a","starter-c"]';
-  assert.equal(worker.formMakerClaimQrStarter_({ uid: 'second', jobId: 'next-job' }, base).id, 'starter-c');
-  assert.throws(() => worker.formMakerClaimQrStarter_({ uid: 'third', jobId: 'last-job' }, base), /qr_template_stock_empty/);
 });
 
 test('capacity uses passengers and QR payload is never read during response normalization', () => {
