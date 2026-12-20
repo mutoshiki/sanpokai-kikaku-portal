@@ -447,7 +447,7 @@ export default function FormMakerWorkspace({ project = null, session: providedSe
               <fieldset className="form-maker-fields">
                 <Grid narrow className="form-maker-date-grid">
                   <Column sm={4} md={4} lg={8}><TextInput id="event-date" labelText="実施日" type="date" value={input.eventDate} onChange={update('eventDate')} /></Column>
-                  <Column sm={4} md={4} lg={8}><TextInput id="application-deadline" labelText="応募締切日" type="date" required={Boolean(input.eventType)} invalid={Boolean(dateOrderError)} invalidText={dateOrderError} helperText={dateOrderError ? undefined : '応募ページに表示されます。受付停止はGoogleフォームで行ってください。'} value={input.deadline} onChange={update('deadline')} /></Column>
+                  <Column sm={4} md={4} lg={8}><TextInput id="application-deadline" labelText="応募締切日" type="date" required={Boolean(input.eventType)} invalid={Boolean(dateOrderError)} invalidText={dateOrderError} helperText={dateOrderError ? undefined : (input.eventType ? '締切日の翌日（日本時間）に自動で受付を停止します。' : '応募ページに表示されます。受付停止はGoogleフォームで行ってください。')} value={input.deadline} onChange={update('deadline')} /></Column>
                 </Grid>
                 <TextArea id="plan-description" labelText="企画の説明" helperText="集合場所、持ち物、注意事項など" rows={3} maxLength={3000} value={input.description} onFocus={() => setDescriptionFocused(true)} onBlur={() => setDescriptionFocused(false)} onChange={update('description')} />
               </fieldset>

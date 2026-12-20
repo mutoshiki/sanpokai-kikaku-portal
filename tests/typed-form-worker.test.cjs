@@ -339,3 +339,59 @@ test('typed worker snapshots backfill the Google response form ID without change
   worker.syncManagedFormImportById_(metadata.formId, null, true, true);
   assert.equal(Object.hasOwn(snapshot, 'formId'), false);
 });
+
+test('typed form deadline includes the full calendar day in Japan', () => {
+  const worker = createWorker();
+  const typed = { typedItemTitles: {}, deadline: '2027-01-31' };
+  assert.equal(worker.managedFormDeadlinePassed_(typed, Date.parse('2027-01-31T14:59:59.999Z')), false);
+  const after = Date.parse('2027-01-31T15:00:00.000Z');
+  assert.equal(worker.managedFormDeadlinePassed_(typed, after), true);
+  assert.equal(worker.managedFormDeadlinePassed_({ deadline: typed.deadline }, after), false);
+  assert.equal(worker.managedFormDeadlinePassed_({ ...typed, deadline: '2026-02-30' }, after), false);
+  assert.equal(worker.managedFormDeadlinePassed_({ ...typed, deadline: '' }, after), false);
+});
+
+test('deadline retirement retains the trigger until the full response snapshot is confirmed', () => {
+  const metadata = { formId: 'editor-form_ID', projectId: 'PROJECT1', deadline: '2000-01-01', typedItemTitles: {},
+    responseCursorMs: Date.now(), lastFullRefreshAtMs: Date.now() };
+  const events = [];
+  let accepting = true;
+  const form = {
+    isAcceptingResponses: () => accepting,
+    setAcceptingResponses(value) { accepting = value; events.push('close'); },
+    getPublishedUrl: () => 'https://docs.google.com/forms/d/e/public-id/viewform',
+    getResponses(...args) {
+      assert.equal(args.length, 0);
+      assert.equal(accepting, false);
+      events.push('full read');
+      return [{ getTimestamp: () => new Date(1) }];
+    },
+    getTitle: () => 'Test',
+  };
+  const submit = { getHandlerFunction: () => 'syncManagedFormOnSubmitV1', getTriggerSourceId: () => metadata.formId };
+  const other = { ...submit, getTriggerSourceId: () => 'other' };
+  const timer = { ...submit, getHandlerFunction: () => 'runFormMakerApplicationSyncV1' };
+  const triggers = [submit, other, timer];
+  const worker = createWorker({
+    FormApp: { openById: () => form },
+    ScriptApp: { getProjectTriggers: () => triggers.slice(), deleteTrigger(trigger) {
+      events.push('delete'); triggers.splice(triggers.indexOf(trigger), 1);
+    } },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+    Utilities: { DigestAlgorithm: {}, Charset: {}, computeDigest: (_algorithm, value) => Array.from(Buffer.from(value)) },
+  });
+  worker.readManagedFormImport_ = () => metadata;
+  worker.writeManagedFormImport_ = () => {};
+  worker.normalizeManagedFormResponse_ = () => ({ id: 'r_test', name: 'Last applicant', updatedAt: 1 });
+  let snapshot;
+  worker.firebasePatchJson_ = (_path, value) => { events.push('write'); snapshot = value; };
+  worker.firebaseGetJson_ = () => { events.push('verify'); return { value: { ...snapshot, applicants: {} } }; };
+  assert.throws(() => worker.syncManagedFormImportById_(metadata.formId, null, false, true), /verification failed/);
+  assert.deepEqual(events, ['close', 'full read', 'write', 'verify']);
+  assert.deepEqual(triggers, [submit, other, timer]);
+  worker.firebaseGetJson_ = () => { events.push('verify'); return { value: snapshot }; };
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), true);
+  assert.deepEqual(events.slice(4), ['full read', 'write', 'verify', 'delete']);
+  assert.deepEqual(triggers, [other, timer]);
+  assert.equal(snapshot.applicants.r_test.name, 'Last applicant');
+});

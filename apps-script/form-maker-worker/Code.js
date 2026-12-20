@@ -1576,6 +1576,16 @@ function recordSyncSuccess_(formId) {
   });
 }
 
+function managedFormDeadlinePassed_(metadata, now) {
+  if (!metadata.typedItemTitles) return false;
+  const date = String(metadata.deadline || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const midnight = Date.parse(date + 'T00:00:00Z');
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) return false;
+  // A deadline covers the whole calendar day in Japan.
+  return now >= midnight + 15 * 60 * 60 * 1000;
+}
+
 function syncManagedFormImportById_(formId, token, force, roomReady) {
   const metadata = readManagedFormImport_(formId);
   if (!metadata || !metadata.projectId) return false;
@@ -1583,11 +1593,18 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
   const form = FormApp.openById(metadata.formId);
   const publishedFormUrl = formMakerPublicFormUrl_(form.getPublishedUrl());
   const responsesFormId = formMakerResponsesFormId_(metadata);
-  if (typeof form.isAcceptingResponses === 'function' && !form.isAcceptingResponses() && typeof cleanupClosedManagedFormSubmitTrigger_ === 'function') {
-    cleanupClosedManagedFormSubmitTrigger_(metadata.formId, form);
-  }
   const now = Date.now();
-  let fullRefresh = force || !Number(metadata.lastFullRefreshAtMs) || now - Number(metadata.lastFullRefreshAtMs) >= FORM_IMPORT_FULL_REFRESH_MS;
+  let closed = typeof form.isAcceptingResponses === 'function' && !form.isAcceptingResponses();
+  if (!closed && managedFormDeadlinePassed_(metadata, now)) {
+    form.setAcceptingResponses(false);
+    closed = !form.isAcceptingResponses();
+    if (!closed) throw new Error('Google Form did not stop accepting responses.');
+  }
+  const finalSync = closed && ScriptApp.getProjectTriggers().some(function (trigger) {
+    return trigger.getHandlerFunction() === FORM_IMPORT_EVENT_TRIGGER_HANDLER &&
+      trigger.getTriggerSourceId() === metadata.formId;
+  });
+  let fullRefresh = finalSync || force || !Number(metadata.lastFullRefreshAtMs) || now - Number(metadata.lastFullRefreshAtMs) >= FORM_IMPORT_FULL_REFRESH_MS;
   const previousCursorMs = Number(metadata.responseCursorMs || 0);
   if (!previousCursorMs) fullRefresh = true;
   let responses = fullRefresh
@@ -1660,11 +1677,19 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
     const room = ensureManagedProjectRoom_(metadata, token);
     if (room.state !== 'ready') throw new Error('Firebase room requires owner repair.');
   }
-  firebasePatchJson_(
-    'rooms/' + validateManagedProjectId_(metadata.projectId) + '/meta/applicationSync',
-    applicationSync,
-    token
-  );
+  const snapshotPath = 'rooms/' + validateManagedProjectId_(metadata.projectId) + '/meta/applicationSync';
+  firebasePatchJson_(snapshotPath, applicationSync, token);
+
+  if (finalSync) {
+    const saved = firebaseGetJson_(snapshotPath, token).value;
+    if (!saved || saved.kind !== applicationSync.kind || Number(saved.version) !== applicationSync.version ||
+        saved.projectId !== applicationSync.projectId || saved.formUrl !== applicationSync.formUrl ||
+        (responsesFormId && saved.formId !== responsesFormId) || Number(saved.responseCount) !== applicationSync.responseCount ||
+        managedApplicationFingerprint_(saved.applicants) !== applicantsHash) {
+      throw new Error('Final application snapshot verification failed.');
+    }
+    cleanupClosedManagedFormSubmitTrigger_(metadata.formId, form);
+  }
 
   metadata.lastSyncedAtMs = now;
   metadata.lastResponseCount = Object.keys(applicants).length;
