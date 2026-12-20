@@ -410,6 +410,7 @@ function formMakerClassifyCreationError_(error) {
 const FORM_IMPORT_EVENT_TRIGGER_HANDLER = 'syncManagedFormOnSubmitV1';
 const FORM_IMPORT_EVENT_TRIGGER_SAFE_TOTAL_LIMIT = 16;
 const FORM_IMPORT_EVENT_SYNC_LOCK_MS = 1000;
+const FORM_IMPORT_SUBMISSION_LOCK_MS = 5000;
 
 function ensureManagedFormSubmitTrigger_(form) {
   if (!form || typeof form.getId !== 'function') return { enabled: false, status: 'invalid_form' };
@@ -465,27 +466,99 @@ function syncManagedFormOnSubmitV1(event) {
   }
 
   const lock = LockService.getUserLock();
-  if (!lock.tryLock(FORM_IMPORT_EVENT_SYNC_LOCK_MS)) return { status: 'deferred' };
+  if (!lock.tryLock(FORM_IMPORT_SUBMISSION_LOCK_MS)) {
+    rememberDeferredManagedFormSync_(formId);
+    return { status: 'deferred' };
+  }
   try {
-    const token = formMakerWorkerIdToken_();
+    return syncManagedFormSubmission_(metadata, formMakerWorkerIdToken_);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function syncManagedFormSubmission_(metadata, getToken) {
+  try {
+    const token = getToken();
     const roomReady = metadata.roomStatus === 'ready' &&
       Date.now() - Number(metadata.roomCheckedAtMs || 0) < FORM_IMPORT_FULL_REFRESH_MS;
     if (!roomReady) {
       const room = ensureManagedProjectRoom_(metadata, token);
       if (room.state !== 'ready') throw new Error('Firebase room requires owner repair.');
     }
-    const updated = syncManagedFormImportById_(formId, token, false, true);
-    recordSyncSuccess_(formId);
+    const updated = syncManagedFormImportById_(metadata.formId, token, false, true);
+    recordSyncSuccess_(metadata.formId);
     return { status: updated ? 'synced' : 'unchanged' };
   } catch (error) {
     const errorCode = classifySyncError_(error);
     recordSyncFailure_(metadata, error, errorCode);
     return { status: 'error', errorCode: errorCode };
+  }
+}
+
+
+
+const FORM_MAKER_DEFERRED_SYNC_PREFIX = 'FORM_MAKER_DEFERRED_SYNC_V1_';
+const FORM_MAKER_DEFERRED_SYNC_BATCH_LIMIT = 3;
+const FORM_MAKER_DEFERRED_SYNC_BUDGET_MS = 30000;
+
+function rememberDeferredManagedFormSync_(formId) {
+  const saved = withMetadataLock_(function () {
+    const props = PropertiesService.getScriptProperties();
+    const key = FORM_MAKER_DEFERRED_SYNC_PREFIX + formId;
+    const previous = props.getProperty(key);
+    const enqueuedAt = previous ? previous.split(':')[0] : String(Date.now());
+    props.setProperty(key, enqueuedAt + ':' + Utilities.getUuid());
+    return true;
+  }, 5000);
+  if (!saved) throw new Error('Deferred form sync was not queued.');
+}
+
+function clearDeferredManagedFormSync_(props, key, generation) {
+  withMetadataLock_(function () {
+    if (props.getProperty(key) === generation) props.deleteProperty(key);
+  });
+}
+
+function processDeferredManagedFormSync_(getToken = formMakerWorkerIdToken_) {
+  const props = PropertiesService.getScriptProperties();
+  const pending = props.getKeys().filter(function (key) {
+    return key.indexOf(FORM_MAKER_DEFERRED_SYNC_PREFIX) === 0;
+  }).map(function (key) {
+    return { key: key, generation: props.getProperty(key) };
+  }).filter(function (entry) {
+    return Boolean(entry.generation);
+  }).sort(function (a, b) {
+    return Number(a.generation.split(':')[0]) - Number(b.generation.split(':')[0]);
+  });
+  if (!pending.length) return;
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(FORM_IMPORT_EVENT_SYNC_LOCK_MS)) return;
+  const startedAt = Date.now();
+  let attempted = 0;
+  let token;
+  try {
+    for (const entry of pending) {
+      if (attempted >= FORM_MAKER_DEFERRED_SYNC_BATCH_LIMIT ||
+          Date.now() - startedAt >= FORM_MAKER_DEFERRED_SYNC_BUDGET_MS) break;
+      const formId = entry.key.slice(FORM_MAKER_DEFERRED_SYNC_PREFIX.length);
+      const metadata = readManagedFormImport_(formId);
+      if (!metadata || metadata.syncOwner !== 'worker-v1' || !metadata.projectId) {
+        clearDeferredManagedFormSync_(props, entry.key, entry.generation);
+        continue;
+      }
+      if (metadata.status === 'paused' || Number(metadata.nextAttemptAtMs || 0) > Date.now()) continue;
+      attempted++;
+      const result = syncManagedFormSubmission_(metadata, function () {
+        if (!token) token = getToken();
+        return token;
+      });
+      if (result.status !== 'error') clearDeferredManagedFormSync_(props, entry.key, entry.generation);
+    }
   } finally {
     lock.releaseLock();
   }
 }
-
 
 
 // ===== firebase-client.gs =====
@@ -1235,6 +1308,7 @@ const FORM_IMPORT_HISTORY_LIMIT = 100;
 const FORM_IMPORT_BATCH_LIMIT = 20;
 const FORM_IMPORT_PRIORITY_LIMIT = 5;
 const FORM_IMPORT_FULL_REFRESH_MS = 60 * 60 * 1000;
+const FORM_IMPORT_CLOSED_AUDIT_MS = 24 * FORM_IMPORT_FULL_REFRESH_MS;
 const FORM_IMPORT_INCREMENTAL_OVERLAP_MS = 2 * 60 * 1000;
 const FORM_IMPORT_METADATA_LOCK_MS = 1000;
 const FORM_IMPORT_SYNC_LEASE_KEY = 'FORM_IMPORT_SYNC_LEASE_V1';
@@ -1586,25 +1660,25 @@ function managedFormDeadlinePassed_(metadata, now) {
   return now >= midnight + 15 * 60 * 60 * 1000;
 }
 
-function syncManagedFormImportById_(formId, token, force, roomReady) {
+function syncManagedFormImportById_(formId, token, force, roomReady, knownForm) {
   const metadata = readManagedFormImport_(formId);
   if (!metadata || !metadata.projectId) return false;
 
-  const form = FormApp.openById(metadata.formId);
+  const form = knownForm || FormApp.openById(metadata.formId);
   const publishedFormUrl = formMakerPublicFormUrl_(form.getPublishedUrl());
   const responsesFormId = formMakerResponsesFormId_(metadata);
   const now = Date.now();
   let closed = typeof form.isAcceptingResponses === 'function' && !form.isAcceptingResponses();
+  const reopened = !closed && Boolean(metadata.closedSyncVerifiedAtMs);
+  if (reopened) delete metadata.closedSyncVerifiedAtMs;
   if (!closed && managedFormDeadlinePassed_(metadata, now)) {
     form.setAcceptingResponses(false);
     closed = !form.isAcceptingResponses();
     if (!closed) throw new Error('Google Form did not stop accepting responses.');
   }
-  const finalSync = closed && ScriptApp.getProjectTriggers().some(function (trigger) {
-    return trigger.getHandlerFunction() === FORM_IMPORT_EVENT_TRIGGER_HANDLER &&
-      trigger.getTriggerSourceId() === metadata.formId;
-  });
-  let fullRefresh = finalSync || force || !Number(metadata.lastFullRefreshAtMs) || now - Number(metadata.lastFullRefreshAtMs) >= FORM_IMPORT_FULL_REFRESH_MS;
+  if (closed && !force && now - Number(metadata.closedSyncVerifiedAtMs || 0) < FORM_IMPORT_CLOSED_AUDIT_MS) return false;
+  const finalSync = closed;
+  let fullRefresh = finalSync || reopened || force || !Number(metadata.lastFullRefreshAtMs) || now - Number(metadata.lastFullRefreshAtMs) >= FORM_IMPORT_FULL_REFRESH_MS;
   const previousCursorMs = Number(metadata.responseCursorMs || 0);
   if (!previousCursorMs) fullRefresh = true;
   let responses = fullRefresh
@@ -1689,6 +1763,11 @@ function syncManagedFormImportById_(formId, token, force, roomReady) {
       throw new Error('Final application snapshot verification failed.');
     }
     cleanupClosedManagedFormSubmitTrigger_(metadata.formId, form);
+    const triggerStillPresent = ScriptApp.getProjectTriggers().some(function (trigger) {
+      return trigger.getHandlerFunction() === FORM_IMPORT_EVENT_TRIGGER_HANDLER &&
+        trigger.getTriggerSourceId() === metadata.formId;
+    });
+    if (!triggerStillPresent && !form.isAcceptingResponses()) metadata.closedSyncVerifiedAtMs = now;
   }
 
   metadata.lastSyncedAtMs = now;
@@ -2436,11 +2515,12 @@ function formMakerValidateAdmissionReservation_(uid, jobId, slotId, kind, reques
     slot.requestHash === requestHash && Number(slot.requestedAt) === Number(requestedAt));
 }
 
-function formMakerCleanupOneOrphanAdmissionSlot_(idToken) {
+function formMakerCleanupOneOrphanAdmissionSlot_(getToken) {
   const properties = PropertiesService.getScriptProperties();
   const now = Date.now();
   const lastRun = Number(properties.getProperty(FORM_MAKER_ADMISSION_CLEANUP_AT_PROPERTY) || 0);
   if (now - lastRun < 5 * 60 * 1000) return 0;
+  const idToken = getToken();
   properties.setProperty(FORM_MAKER_ADMISSION_CLEANUP_AT_PROPERTY, String(now));
   const response = formMakerWorkerRequest_('get', 'formMakerV1/admission/slots', {
     idToken: idToken,
@@ -2528,13 +2608,19 @@ function processFormMakerApplicationSync_() {
       const syncLock = LockService.getUserLock();
       if (!syncLock.tryLock(FORM_IMPORT_EVENT_SYNC_LOCK_MS)) { summary.skipped += 1; continue; }
       try {
-        try { ensureManagedFormSubmitTrigger_(FormApp.openById(formId)); } catch (_) {}
+        const form = FormApp.openById(formId);
+        if (Date.now() - Number(metadata.closedSyncVerifiedAtMs || 0) < FORM_IMPORT_CLOSED_AUDIT_MS &&
+            !form.isAcceptingResponses()) {
+          summary.skipped += 1;
+          continue;
+        }
+        try { ensureManagedFormSubmitTrigger_(form); } catch (_) {}
         const roomReady = metadata.roomStatus === 'ready' && Date.now() - Number(metadata.roomCheckedAtMs || 0) < FORM_IMPORT_FULL_REFRESH_MS;
         if (!roomReady) {
           const initialized = ensureManagedProjectRoom_(metadata, token);
           if (initialized.state !== 'ready') throw new Error('Firebase room requires owner repair.');
         }
-        syncManagedFormImportById_(formId, token, false, true);
+        syncManagedFormImportById_(formId, token, false, true, form);
         recordSyncSuccess_(formId);
         summary.succeeded += 1;
       } catch (error) {
@@ -2591,7 +2677,7 @@ function formMakerQueueAcceptanceMode_() {
   return configured == null || configured === '' ? 'open' : String(configured);
 }
 
-function processFormMakerQueue_() {
+function processFormMakerQueue_(getToken = formMakerWorkerIdToken_) {
   const properties = PropertiesService.getScriptProperties();
   const acceptanceMode = formMakerQueueAcceptanceMode_();
   if (acceptanceMode !== 'open' && acceptanceMode !== 'test') {
@@ -2631,7 +2717,7 @@ function processFormMakerQueue_() {
     }
     lease = Utilities.getUuid();
     properties.setProperty(FORM_MAKER_QUEUE_ACTIVE_LEASE_PROPERTY, JSON.stringify({ id: lease, expiresAt: start + FORM_MAKER_QUEUE_RUN_BUDGET_MS + 60000 }));
-    idToken = formMakerWorkerIdToken_();
+    idToken = getToken();
     job = formMakerClaimNextJobLocked_(idToken);
     if (!job) {
       properties.deleteProperty(FORM_MAKER_QUEUE_ACTIVE_LEASE_PROPERTY);
@@ -2693,8 +2779,16 @@ function runFormMakerQueueV1() {
   if (PropertiesService.getScriptProperties().getProperty(FORM_MAKER_QUEUE_ENABLED_PROPERTY) !== 'true') {
     return formMakerRecordQueueState_('paused', '');
   }
-  try { formMakerCleanupOneOrphanAdmissionSlot_(formMakerWorkerIdToken_()); } catch (_) {}
-  return processFormMakerQueue_();
+  let idToken;
+  const getToken = function () {
+    if (!idToken) idToken = formMakerWorkerIdToken_();
+    return idToken;
+  };
+  try { formMakerCleanupOneOrphanAdmissionSlot_(getToken); } catch (_) {}
+  const result = processFormMakerQueue_(getToken);
+  try { processDeferredManagedFormSync_(getToken); }
+  catch (_) { console.error('Deferred form sync failed; pending items remain queued.'); }
+  return result;
 }
 
 /** Replace older queue timer triggers with one five-minute trigger. */

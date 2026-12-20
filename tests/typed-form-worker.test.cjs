@@ -362,8 +362,7 @@ test('deadline retirement retains the trigger until the full response snapshot i
     getPublishedUrl: () => 'https://docs.google.com/forms/d/e/public-id/viewform',
     getResponses(...args) {
       assert.equal(args.length, 0);
-      assert.equal(accepting, false);
-      events.push('full read');
+      events.push(accepting ? 'reopened full read' : 'full read');
       return [{ getTimestamp: () => new Date(1) }];
     },
     getTitle: () => 'Test',
@@ -389,9 +388,99 @@ test('deadline retirement retains the trigger until the full response snapshot i
   assert.throws(() => worker.syncManagedFormImportById_(metadata.formId, null, false, true), /verification failed/);
   assert.deepEqual(events, ['close', 'full read', 'write', 'verify']);
   assert.deepEqual(triggers, [submit, other, timer]);
+  assert.equal(metadata.closedSyncVerifiedAtMs, undefined);
   worker.firebaseGetJson_ = () => { events.push('verify'); return { value: snapshot }; };
   assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), true);
   assert.deepEqual(events.slice(4), ['full read', 'write', 'verify', 'delete']);
   assert.deepEqual(triggers, [other, timer]);
   assert.equal(snapshot.applicants.r_test.name, 'Last applicant');
+  assert.ok(metadata.closedSyncVerifiedAtMs);
+  events.length = 0;
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), false);
+  assert.deepEqual(events, [], 'closed verified form skips response reads and Firebase calls');
+  metadata.closedSyncVerifiedAtMs -= 25 * 60 * 60 * 1000;
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), true);
+  assert.deepEqual(events, ['full read', 'write', 'verify'], 'periodic audit also works without a submit trigger');
+
+  events.length = 0;
+  accepting = true;
+  metadata.deadline = '2099-01-01';
+  assert.equal(worker.syncManagedFormImportById_(metadata.formId, null, false, true), true);
+  assert.equal(metadata.closedSyncVerifiedAtMs, undefined);
+  assert.deepEqual(events, ['reopened full read', 'write']);
+});
+
+test('the existing five-minute queue run retries only deferred forms without another submission', () => {
+  const values = new Map([['FORM_MAKER_QUEUE_ENABLED_V1', 'true']]);
+  const synced = [];
+  const props = {
+    getKeys: () => [...values.keys()],
+    getProperty: (key) => values.get(key) ?? null,
+    setProperty: (key, value) => values.set(key, value),
+    deleteProperty: (key) => values.delete(key),
+  };
+  let busy = true;
+  let count = 0;
+  let failed = false;
+  let overlap = false;
+  const metadataLock = { tryLock: () => true, releaseLock() {} };
+  const timeouts = [];
+  const userLock = { tryLock: (ms) => { timeouts.push(ms); return !busy; }, releaseLock() {} };
+  const worker = createWorker({
+    PropertiesService: { getScriptProperties: () => props },
+    LockService: { getUserLock: () => userLock, getScriptLock: () => metadataLock },
+    Utilities: { getUuid: () => String(++count) },
+  });
+  const formId = 'hiking-form';
+  const key = 'FORM_MAKER_DEFERRED_SYNC_V1_' + formId;
+  worker.readManagedFormImport_ = (id) => ({
+    formId: id, syncOwner: 'worker-v1', status: 'active', projectId: id,
+    roomStatus: 'ready', roomCheckedAtMs: Date.now(),
+  });
+  let refreshes = 0;
+  worker.formMakerWorkerIdToken_ = () => { refreshes++; return 'worker-session'; };
+  worker.ensureFormMakerQueueTrigger_ = () => {};
+  worker.ensureFormMakerHourlyReconciliationTrigger_ = () => {};
+  worker.formMakerCleanupOneOrphanAdmissionSlot_ = (getToken) => assert.equal(getToken(), 'worker-session');
+  worker.processFormMakerQueue_ = (getToken) => {
+    assert.equal(getToken(), 'worker-session');
+    return 'normal-queue-result';
+  };
+  worker.syncManagedFormImportById_ = (id) => {
+    synced.push(id);
+    if (failed) throw new Error('temporary');
+    if (overlap) worker.rememberDeferredManagedFormSync_(id);
+    return true;
+  };
+  worker.recordSyncSuccess_ = () => {};
+  worker.recordSyncFailure_ = () => {};
+  assert.equal(worker.syncManagedFormOnSubmitV1({
+    source: { getId: () => formId },
+    response: { getId: () => 'response' },
+  }).status, 'deferred');
+  assert.deepEqual(timeouts, [5000]);
+  const generation = values.get(key);
+  assert.ok(generation);
+  assert.equal(worker.runFormMakerQueueV1(), 'normal-queue-result');
+  assert.deepEqual(synced, []);
+  assert.equal(values.get(key), generation);
+
+  busy = false;
+  failed = true;
+  worker.runFormMakerQueueV1();
+  assert.equal(values.get(key), generation, 'a failed retry stays queued');
+
+  failed = false;
+  overlap = true;
+  worker.runFormMakerQueueV1();
+  assert.notEqual(values.get(key), generation, 'a newer deferral must survive older work');
+  assert.ok(values.has(key));
+
+  overlap = false;
+  worker.runFormMakerQueueV1();
+  worker.runFormMakerQueueV1();
+  assert.deepEqual(synced, [formId, formId, formId]);
+  assert.equal(values.has(key), false);
+  assert.deepEqual(timeouts, [5000, 1000, 1000, 1000, 1000]);
+  assert.equal(refreshes, 5, 'one Firebase refresh per invocation, including retry runs');
 });
